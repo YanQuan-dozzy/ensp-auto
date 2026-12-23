@@ -17,6 +17,11 @@ files:
   - '!resources/_icon-preview.png'
   - package.json
 
+# 随应用分发项目许可，避免与 Electron 自带的许可文件重名。
+extraFiles:
+  - from: LICENSE
+    to: LICENSE.ensp-auto.txt
+
 # 无原生模块需要编译（ssh2 的可选 cpu-features 未安装，运行时自动降级），
 # 关闭 npmRebuild 避免构建时触发 node-gyp 下载与编译。
 npmRebuild: false

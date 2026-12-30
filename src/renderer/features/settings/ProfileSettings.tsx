@@ -119,7 +119,9 @@ export function ProfileSettings(): ReactNode {
     if (configuredProfileIds.includes(p.id)) await setProfileKey(p.id, '')
     await writeAgent({
       profiles: list,
-      activeProfileId: agent.activeProfileId === p.id ? list[0]!.id : agent.activeProfileId
+      activeProfileId: agent.activeProfileId === p.id ? list[0]!.id : agent.activeProfileId,
+      // v2.32：删掉的是辅助任务模型时同步清空，避免指向不存在的档案
+      ...(agent.auxProfileId === p.id ? { auxProfileId: '' } : {})
     })
   }
 
@@ -256,6 +258,28 @@ export function ProfileSettings(): ReactNode {
             >
               <option value="react">真实运行时（自研 ReAct 循环）</option>
               <option value="mock">mock 运行时（离线回放）</option>
+            </select>
+          }
+        />
+      </Section>
+
+      <Section label="辅助任务模型（可选）">
+        <Row
+          title="标题与摘要使用"
+          desc="会话标题、上下文摘要这类辅助请求用的模型，建议选更快/更便宜的档。主对话始终使用当前活跃模型；留空或该档未配置密钥时自动跟随活跃模型。"
+          control={
+            <select
+              value={agent.auxProfileId ?? ''}
+              onChange={(e) => {
+                void writeAgent({ auxProfileId: e.target.value })
+              }}
+            >
+              <option value="">跟随当前活跃模型</option>
+              {profiles.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.label || p.model}
+                </option>
+              ))}
             </select>
           }
         />

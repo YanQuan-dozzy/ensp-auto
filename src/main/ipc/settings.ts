@@ -42,12 +42,17 @@ export function registerSettingsIpc(services: Services): void {
       const incoming = a.profiles === undefined ? cur.profiles : sanitizeProfiles(a.profiles)
       const nextProfiles = incoming.length > 0 ? incoming : cur.profiles
       const wanted = toStr(a.activeProfileId)
+      // v2.32：辅助模型档案（标题/摘要）。空串 = 清除（跟随活跃档案）；非法 id 也按清除处理。
+      const wantedAux =
+        a.auxProfileId === undefined ? (cur.auxProfileId ?? '') : toStr(a.auxProfileId)
+      const auxProfileId = nextProfiles.some((p) => p.id === wantedAux) ? wantedAux : ''
       safe.agent = {
         runtime: a.runtime === 'mock' ? 'mock' : a.runtime === 'react' ? 'react' : cur.runtime,
         profiles: nextProfiles,
         activeProfileId: nextProfiles.some((p) => p.id === wanted)
           ? wanted
           : nextProfiles[0]!.id,
+        auxProfileId,
         systemPrompt:
           typeof a.systemPrompt === 'string'
             ? a.systemPrompt.slice(0, MAX_SYSTEM_PROMPT)

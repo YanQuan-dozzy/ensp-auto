@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支连续推送时取消旧任务，避免浪费 runner
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    # 项目只面向 Windows（eNSP / PowerShell 启动脚本 / 打包目标均为 win x64），
+    # 因此直接在 windows-latest 上验证，避免出现「Linux 过了、Windows 挂了」的假绿。
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # 与 README「从源码运行」推荐的 Node 主版本一致
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          # 部分网络环境访问官方 Electron 下载较慢；使用与 README 一致的镜像
+          ELECTRON_MIRROR: https://npmmirror.com/mirrors/electron/
+
+      - name: Typecheck (node / web / tests)
+        run: npm run typecheck
+
+      - name: Check documentation source paths
+        run: python tools/check-doc-paths.py --verbose
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Production build
+        run: npm run build

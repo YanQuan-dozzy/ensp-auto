@@ -39,7 +39,7 @@ ALLOW_SEGMENTS = (
     'out',
 )
 
-TARGETS = ['README.md'] + [
+TARGETS = ['README.md', 'CONTRIBUTING.md'] + [
     p for p in sorted(glob.glob('docs/*.md')) if os.path.basename(p) != 'OPTIMIZATION-REVIEW.md'
 ]
 
@@ -81,6 +81,10 @@ def main():
             # 只剥包裹符号（反引号 / 括号 / 句读），**不能连 `.` 一起剥**：
             # 那会把 `.vscode/settings.json` 的前导点吃掉，变成定位不到的 `vscode/...`
             raw = m.group(0).strip('`(),:;').rstrip('.')
+            # 外链（https://host/a/b.yml）不是仓库路径：正则只认「带斜杠的路径形态」，
+            # 会把 URL 的 host + path 段一并抽出来（README 的 CI badge 就踩过这个误报）。
+            if raw.startswith('//') or text[max(0, m.start() - 8):m.start()].endswith((':/', ':\\')):
+                continue
             if is_allowed(raw):
                 continue
             total += 1

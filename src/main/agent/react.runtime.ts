@@ -65,11 +65,44 @@ import {
   repeatGuardEnabledOf,
   type RepeatChain
 } from '@shared/repeat-guard'
+import {
+  buildVerifyNudgeMessage,
+  emptyVerifyTracker,
+  markVerifyNudged,
+  observeVerifyOutcome,
+  shouldNudgeVerify,
+  type VerifyTracker
+} from '@shared/verify-loop'
 import { renderSpillDump, spillLocatorNotice } from '@shared/spill'
+import {
+  buildToolCatalog,
+  isCoreTool,
+  LOAD_SKILL_NAME,
+  shouldDeferTools,
+  TOOL_SEARCH_NAME,
+  type ToolCatalogEntry
+} from '@shared/tool-search'
+import type { SkillContent } from '../skills/prompt'
+import { untrustedResultMarker } from '@shared/untrusted'
 import { toLLMTools, type ToolContext, type ToolSpec } from '../tools/registry'
 import { buildLLM, type LLMHandle, type LLMSettings } from './llm/models'
 import { consumeEvent, newTurn, type CollectedToolCall } from './llm/translate'
-import { buildAgentSystemPrompt, buildSummaryUserMessage, PLAN_MODE_PROMPT_BLOCK, SUMMARY_SYSTEM_PROMPT } from './llm/prompt'
+import {
+  buildAgentSystemPrompt,
+  buildSubagentSystemPrompt,
+  buildSummaryUserMessage,
+  PLAN_MODE_PROMPT_BLOCK,
+  SUMMARY_SYSTEM_PROMPT
+} from './llm/prompt'
+import {
+  capSubagentReport,
+  SUBAGENT_MAX_ROUNDS,
+  SUBAGENT_TIMEOUT_MS,
+  SUBAGENT_TOOL_NAME,
+  subagentTools,
+  type SubagentRequest,
+  type SubagentResult
+} from '@shared/subagent'
 import {
   explainFailure,
   isOverflowFailure,
@@ -135,6 +168,21 @@ export interface ReactRuntimeOptions {
    * 而不必启一个真实 provider 去赌（R53 那类「设置是死的」缺陷正是靠这一层才测得到）。
    */
   buildLlm?: (settings: LLMSettings) => Promise<LLMHandle>
+  /**
+   * v2.32：提示词角色。只读子代理由运行时内部以 `'readonly-subagent'` 创建，
+   * 使用专用的 `SUBAGENT_SYSTEM_PROMPT`（而不是主代理的完整提示词）。
+   * 缺省 `'main'`。
+   */
+  promptKind?: 'main' | 'readonly-subagent'
+  /** v2.32：覆盖本轮最大轮次（只读子代理用较短上限；仍受档案 maxRounds 的封顶约束） */
+  maxRoundsOverride?: number
+  /**
+   * v2.32：辅助任务（会话标题 / 上下文摘要）使用的模型档案与密钥。
+   *
+   * 由宿主从设置里解析（只有用户显式指定且该档案有密钥时才会传入）。
+   * 缺省或装配失败时静默回退到主档案 —— 辅助任务失败绝不能影响主任务。
+   */
+  aux?: { profile: ModelProfile; apiKey: string }
 }
 
 interface ToolRunResult {
@@ -159,6 +207,13 @@ const SUMMARY_MAX_TOKENS = 2_000
 
 /** `handle.models.getModel()` 解析出的模型对象（摘要请求要复用它） */
 type ResolvedModel = NonNullable<ReturnType<LLMHandle['models']['getModel']>>
+
+/** v2.32：辅助文本请求（标题 / 摘要）的目标模型 —— 可能是辅助档案，也可能是主档案回退 */
+interface AuxTarget {
+  handle: LLMHandle
+  model: ResolvedModel
+  apiKey: string
+}
 
 const failResult = (code: string, message: string, ms: number): ToolRunResult => ({
   ok: false,
@@ -333,11 +388,28 @@ export class ReactRuntime implements AgentRuntime {
     })
     const model = handle.models.getModel(handle.provider, handle.modelId)
     if (!model) throw new Error(`模型不存在：${handle.modelId}`)
+    // v2.32：标题/摘要走辅助档案（若配置且可用），否则回退主档案
+    const auxTarget: AuxTarget = await this.resolveAuxTarget(handle, model)
 
     const toolMap = new Map<string, ToolSpec>(this.deps.tools.map((t) => [t.name, t]))
-    const tools = toLLMTools(this.deps.tools)
+    // v2.31：渐进式工具披露。工具表超过阈值时只把核心工具直接下发给模型，其余经
+    // tool_search 检索后由 activeToolNames 激活；小工具表（测试桩 / 少量工具）保持全量下发。
+    const deferTools = shouldDeferTools(this.deps.tools)
+    const activeToolNames = new Set<string>(
+      deferTools
+        ? this.deps.tools.filter((t) => isCoreTool(t.name)).map((t) => t.name)
+        : this.deps.tools.map((t) => t.name)
+    )
+    const allLlmTools = toLLMTools(this.deps.tools)
+    const llmToolsNow = () =>
+      deferTools ? allLlmTools.filter((t) => activeToolNames.has(t.name)) : allLlmTools
+    const toolCatalog: readonly ToolCatalogEntry[] = buildToolCatalog(this.deps.tools)
 
-    const ctx = this.buildContext(input, input.signal, out)
+    const ctx = this.buildContext(input, input.signal, out, {
+      toolCatalog: () => toolCatalog,
+      activeToolNames: () => [...activeToolNames],
+      skills: () => this.deps.getSkills?.() ?? []
+    })
 
     // pi-ai Context：systemPrompt 与 messages、tools 分离的 transcript 结构
     // v0.4：先注入会话树祖先链（历史），再追加本次指令
@@ -373,11 +445,17 @@ export class ReactRuntime implements AgentRuntime {
     // AI 标题，标题一直停留在「首条消息截断」的兜底值上。
     this.onFinish = async (reason: 'completed' | 'aborted' | 'failed'): Promise<void> => {
       if (reason !== 'completed') return
-      await this.generateTitle(handle, model, input, out, input.signal)
+      await this.generateTitle(auxTarget, input, out, input.signal)
     }
 
     // v2.7：批准后要把探索用掉的轮次还回去，所以是 let
-    let maxRounds = Math.max(1, profile.maxRounds)
+    // v2.32：只读子代理用更短的上限（仍不超过档案自身轮次）
+    let maxRounds = Math.max(
+      1,
+      this.options.maxRoundsOverride
+        ? Math.min(profile.maxRounds, this.options.maxRoundsOverride)
+        : profile.maxRounds
+    )
     /**
      * v2.9：轮次将尽的收尾提醒是否已发过（一次任务最多发一次）。
      *
@@ -395,6 +473,8 @@ export class ReactRuntime implements AgentRuntime {
      */
     let repeatChain: RepeatChain = EMPTY_REPEAT_CHAIN
     const repeatGuardEnabled = repeatGuardEnabledOf(settings)
+    // v2.31：收尾验证提醒 —— 配置变更成功后若没有成功的验证结果，提醒模型一次（见 shared/verify-loop.ts）
+    let verifyTracker: VerifyTracker = emptyVerifyTracker()
     const retry = settings.retry
     const compaction = settings.compaction
     // v2.3：溢出判定用「这一档自己声明的窗口」，不再用模型元数据里的统一值 ——
@@ -409,12 +489,25 @@ export class ReactRuntime implements AgentRuntime {
     // D14：字符预算必须把它一并计入 —— transcriptMaxChars 的压缩只作用在 messages 上，
     // 若 skill 注入无上限，system prompt 再大压缩也追不上，会出现「上下文看着很小却总报溢出」。
     const topologyDir = settings.storage?.topologyDir
-    const basePrompt = buildAgentSystemPrompt(
-      this.deps.getSkills?.(),
-      // R53：用户在设置里写的自定义指令必须真的进提示词，否则这个设置项是个死开关
-      this.deps.getCustomInstructions?.(),
-      topologyDir ? { topologyDir } : undefined
-    )
+    // v2.31：技能渐进披露要求运行时确实提供了 load_skill 工具，否则退回整段注入
+    // （不能给模型一个指向不存在工具的目录指引）。
+    const progressiveSkills = this.deps.tools.some((t) => t.name === LOAD_SKILL_NAME)
+    const coreToolCount = this.deps.tools.filter((t) => isCoreTool(t.name)).length
+    const toolSearchInfo = deferTools
+      ? { coreCount: coreToolCount, deferredCount: this.deps.tools.length - coreToolCount }
+      : null
+    // R53：用户在设置里写的自定义指令必须真的进提示词，否则这个设置项是个死开关
+    const basePrompt =
+      this.options.promptKind === 'readonly-subagent'
+        ? buildSubagentSystemPrompt({
+            ...(topologyDir ? { topologyDir } : {}),
+            ...(toolSearchInfo ? { toolSearch: toolSearchInfo } : {})
+          })
+        : buildAgentSystemPrompt(this.deps.getSkills?.(), this.deps.getCustomInstructions?.(), {
+            ...(topologyDir ? { topologyDir } : {}),
+            ...(toolSearchInfo ? { toolSearch: toolSearchInfo } : {}),
+            ...(progressiveSkills ? { progressiveSkills: true } : {})
+          })
 
     // —— v2.7：任务清单 ——
     // 按会话根 ID 分桶（不是 sessionId —— 那个恒为 'main'，跨会话会串味）。
@@ -515,7 +608,7 @@ export class ReactRuntime implements AgentRuntime {
 
       let text = ''
       try {
-        text = await this.runSummaryRequest(handle, model, plan.body, input.signal)
+        text = await this.runSummaryRequest(auxTarget, plan.body, input.signal)
         if (!text.trim()) lastSummaryError = '模型返回了空摘要'
       } catch (e) {
         lastSummaryError = e instanceof Error ? e.message : String(e)
@@ -672,7 +765,7 @@ export class ReactRuntime implements AgentRuntime {
         // 逐档可配的项一律走这里下发，避免「设置页能改但请求不带」的死开关；
         // 但**采样参数要先看这一档模型接不接受** —— Kimi K3、Claude 5 这类新模型
         // 对 temperature / top_p 传非默认值会直接 400，无条件下发等于把请求打死。
-        const context = { systemPrompt, messages, tools }
+        const context = { systemPrompt, messages, tools: llmToolsNow() }
         // v2.6：记下这次请求真实发出去的字符数 —— provider 回来的 usage 是**这一次**的，
         // 用它除以这个字符数就是这一档模型在这类内容上的真实换算比（校准）。
         const requestChars = estimateChars(messages) + systemPrompt.length
@@ -829,6 +922,24 @@ export class ReactRuntime implements AgentRuntime {
       messages.push(finalMessage)
 
       if (acc.toolCalls.length === 0 || !roundDone) {
+        // v2.31：收尾验证提醒。只提醒一次，且必须还有下一轮可用（否则提醒完直接撞最大轮次）。
+        // 注入为 user 消息并把提示同步到界面 —— 与「轮次将尽提醒」「重复调用防护」同一出口。
+        if (roundDone && shouldNudgeVerify(verifyTracker, { planMode, hasNextRound: round + 1 < maxRounds })) {
+          const pendingTools = [...verifyTracker.pending]
+          verifyTracker = markVerifyNudged(verifyTracker)
+          messages.push({
+            role: 'user',
+            content: buildVerifyNudgeMessage(pendingTools),
+            timestamp: Date.now()
+          })
+          out.push({
+            type: 'error',
+            message:
+              `配置变更（${pendingTools.join('、')}）后尚未看到验证结果，已提醒代理先验证或在结论里说明未验证原因。`,
+            recoverable: true
+          })
+          continue
+        }
         // v2.7 计划模式：只读探索结束、方案已产出 → 就地评审一次。
         // 不复用「结束这一轮、让用户再发一条消息」是因为那会丢掉整轮的现场
         // （已连上的设备、已采集的回显、已建的快照），用户批准后还得从头再查一遍。
@@ -961,8 +1072,10 @@ export class ReactRuntime implements AgentRuntime {
         // 运行时不认识具体工具名）。图片**不进 payload**：payload 会被压缩/截断/
         // 溢出归档，base64 塞进去会把它们全部拖垮。读失败时补一条文字说明 ——
         // 否则模型只知道「工具成功了」却看不到图，会反复重试同一个调用。
+        // v2.32：外部 MCP / 附件 / 子代理报告在文本前加来源标记 —— 不可信数据与指令分开
+        const untrustedMark = untrustedResultMarker(call.name)
         const content: Array<TextContent | ImageContent> = [
-          { type: 'text', text: payload }
+          { type: 'text', text: untrustedMark ? `${untrustedMark}${payload}` : payload }
         ]
         const ref = toolImageRef(result)
         if (ref && modelSeesImages) {
@@ -976,6 +1089,41 @@ export class ReactRuntime implements AgentRuntime {
           isError: !result.ok,
           timestamp: Date.now()
         })
+      }
+
+      // v2.31：按需加载的激活 —— 只认执行成功的结果，且只接受工具表里真实存在的工具名
+      // （handler 返回的 data 是外部形状，不能拿它直接改请求工具表）。
+      // 放在 transcript 写入之后：不改动已按模型调用顺序写好的 toolResult 配对。
+      if (deferTools) {
+        for (const call of acc.toolCalls) {
+          const result = executed.get(call.id)
+          if (!result?.ok) continue
+          if (call.name === TOOL_SEARCH_NAME) {
+            const loaded = (result.data as { loaded?: unknown } | undefined)?.loaded
+            if (Array.isArray(loaded)) {
+              for (const name of loaded) {
+                if (
+                  typeof name === 'string' &&
+                  name !== TOOL_SEARCH_NAME &&
+                  toolMap.has(name)
+                ) {
+                  activeToolNames.add(name)
+                }
+              }
+            }
+          } else if (toolMap.has(call.name)) {
+            // 直接调用成功的延迟工具也保持可见（会话记忆/续跑时模型可能直接叫出工具名）
+            activeToolNames.add(call.name)
+          }
+        }
+      }
+
+      // v2.31：收尾验证提醒的台账 —— 成功下发变更 → 记 pending；成功验证 → 清空。
+      // 与激活循环分开写：验证提醒与是否启用按需加载无关（小工具表同样生效）。
+      for (const call of acc.toolCalls) {
+        const result = executed.get(call.id)
+        if (!result) continue
+        verifyTracker = observeVerifyOutcome(verifyTracker, call.name, result.ok)
       }
 
       // v2.7 / v2.28：清单被改过就刷新界面，并把最新清单**追加到本轮最后一个
@@ -1044,12 +1192,26 @@ export class ReactRuntime implements AgentRuntime {
   private buildContext(
     input: RunInput,
     signal: AbortSignal,
-    out: EventStream<AgentEvent>
+    out: EventStream<AgentEvent>,
+    progressive?: {
+      toolCatalog?: () => readonly ToolCatalogEntry[]
+      activeToolNames?: () => readonly string[]
+      skills?: () => readonly SkillContent[]
+    }
   ): ToolContext {
     const base = this.deps.buildContext(signal)
     return {
       ...base,
       signal,
+      // v2.31：工具按需加载 / 技能按需读取的运行时出口（只有进程内代理有，对外 MCP 出口缺省）
+      ...(progressive?.toolCatalog ? { toolCatalog: progressive.toolCatalog } : {}),
+      ...(progressive?.activeToolNames ? { activeToolNames: progressive.activeToolNames } : {}),
+      ...(progressive?.skills ? { skills: progressive.skills } : {}),
+      // v2.32：只读子代理通道（主代理才有；子代理工具白名单里不含委派自身）
+      ...(this.options.promptKind !== 'readonly-subagent' &&
+      this.deps.tools.some((t) => t.name === SUBAGENT_TOOL_NAME)
+        ? { runReadOnlySubagent: (req: SubagentRequest) => this.runReadOnlySubagent(req, signal) }
+        : {}),
       // v2.7：提问与清单的唯一出口 —— 工具层不直接依赖运行时，只依赖这两个回调/存储
       askUser: (req) => this.askQuestions(req.questions, req.source, signal, out),
       ...(this.deps.todos ? { todos: this.deps.todos } : {}),
@@ -1219,24 +1381,149 @@ export class ReactRuntime implements AgentRuntime {
   }
 
   /**
+   * v2.32：只读调查子代理 —— 隔离上下文的嵌套运行。
+   *
+   * 为什么复用 ReactRuntime 而不是另写一个循环：子代理同样需要工具调度、按需加载、
+   * 上下文压缩、重试、验证提醒这些已经守在运行时里的行为；独立新建子运行可以做到
+   * 「全新上下文 + 受限工具白名单 + 独立轮次上限 + 无宿主副作用」。
+   *
+   * 设计要点：
+   * - 工具表由 `subagentTools()` 显式白名单筛出（只读工具 + tool_search），不含任何写工具；
+   * - 子运行没有 sessionTree / todos / spill / emitEvent，不会往主会话树与界面写事件；
+   * - 标题生成关闭；辅助请求若配置了 aux 模型可共用（它同样是辅助任务）；
+   * - 超时 / 中止走组合 AbortController，子运行会随主任务中止；
+   * - 只回传最终文本报告（截断到上限），中间工具回显留在子上下文里丢弃。
+   */
+  private async runReadOnlySubagent(
+    req: SubagentRequest,
+    signal: AbortSignal
+  ): Promise<SubagentResult> {
+    if (signal.aborted) {
+      return { ok: false, report: '', rounds: 0, toolCalls: 0, error: '任务已中止，子代理未启动' }
+    }
+    const settings = this.deps.getSettings()
+    const subSettings: Settings = {
+      ...settings,
+      agent: { ...settings.agent, systemPrompt: '' },
+      // 子运行不需要会话标题（无 rootId 本来也不会发，这里显式关掉更清楚）
+      title: { ...settings.title, enabled: false }
+    }
+    const childDeps: AgentDeps = {
+      tools: subagentTools(this.deps.tools),
+      getSettings: () => subSettings,
+      getSkills: () => [],
+      getCustomInstructions: () => '',
+      buildContext: (sig) => this.deps.buildContext(sig)
+    }
+    const limit = req.thoroughness === 'quick' ? Math.min(6, SUBAGENT_MAX_ROUNDS) : SUBAGENT_MAX_ROUNDS
+    const child = new ReactRuntime(childDeps, {
+      apiKey: this.options.apiKey,
+      ...(this.options.allowDangerousWithGate !== undefined
+        ? { allowDangerousWithGate: this.options.allowDangerousWithGate }
+        : {}),
+      ...(this.options.buildLlm ? { buildLlm: this.options.buildLlm } : {}),
+      ...(this.options.aux ? { aux: this.options.aux } : {}),
+      promptKind: 'readonly-subagent',
+      maxRoundsOverride: limit
+    })
+
+    const ctl = new AbortController()
+    const onAbort = (): void => ctl.abort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => ctl.abort(), SUBAGENT_TIMEOUT_MS)
+
+    let text = ''
+    let rounds = 0
+    let toolCalls = 0
+    let doneReason = 'failed'
+    let lastError = ''
+    try {
+      for await (const ev of child.run({ sessionId: 'subagent', text: req.task, signal: ctl.signal })) {
+        if (ev.type === 'text') text += ev.delta
+        else if (ev.type === 'tool_start') toolCalls += 1
+        else if (ev.type === 'usage') rounds += 1
+        else if (ev.type === 'done') doneReason = ev.reason
+        else if (ev.type === 'error' && !ev.recoverable) lastError = ev.message
+      }
+    } catch (e) {
+      lastError = e instanceof Error ? e.message : String(e)
+    } finally {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+    }
+
+    const report = capSubagentReport(text)
+    const abortReason = signal.aborted ? '主任务已中止' : '子代理调查超时'
+    if (!report) {
+      return {
+        ok: false,
+        report: '',
+        rounds,
+        toolCalls,
+        error: lastError || (doneReason === 'aborted' ? abortReason : '子代理没有给出结论')
+      }
+    }
+    if (doneReason !== 'completed') {
+      return {
+        ok: false,
+        report,
+        rounds,
+        toolCalls,
+        error:
+          lastError ||
+          (doneReason === 'aborted'
+            ? `${abortReason}，以下是中断前的部分结论`
+            : `子代理未正常结束（${doneReason}），以下是部分结论`)
+      }
+    }
+    return { ok: true, report, rounds, toolCalls }
+  }
+
+  /**
+   * v2.32：解析辅助任务目标模型。
+   *
+   * 用户显式指定了辅助档案且该档案有密钥时，用它做标题与摘要（通常更小更快更便宜）；
+   * 任何异常（装配失败 / 取不到模型）都静默回退主档案 —— 辅助任务是锦上添花，
+   * 绝不能因为第二个端点不可用而拖垮主任务或压缩流程。
+   */
+  private async resolveAuxTarget(primaryHandle: LLMHandle, primaryModel: ResolvedModel): Promise<AuxTarget> {
+    const fallback: AuxTarget = { handle: primaryHandle, model: primaryModel, apiKey: this.options.apiKey }
+    const aux = this.options.aux
+    if (!aux?.profile || !aux.apiKey) return fallback
+    try {
+      const p = aux.profile
+      const capability = capabilityOf(p)
+      const handle = await (this.options.buildLlm ?? buildLLM)({
+        provider: p.provider,
+        baseUrl: p.baseUrl,
+        model: p.model,
+        apiKey: aux.apiKey,
+        contextWindow: effectiveContextWindow(p),
+        maxOutputTokens: p.maxOutputTokens,
+        supportsImage: p.supportsImage,
+        thinking: capability.thinking,
+        thinkingEfforts: availableEfforts(capability)
+      })
+      const model = handle.models.getModel(handle.provider, handle.modelId)
+      if (!model) return fallback
+      return { handle, model, apiKey: aux.apiKey }
+    } catch {
+      return fallback
+    }
+  }
+
+  /**
    * 发一次**摘要专用**的模型请求（L3，v2.6），返回摘要正文。
    *
-   * 为什么复用同一个模型句柄而不是另配一个小模型：用户只配了一档模型的密钥，
-   * 悄悄换模型会出现「摘要用了一个没配 Key 的端点」这类凭据事故。
+   * 默认复用主模型句柄；v2.32 起若宿主配置了辅助档案则走辅助模型（见 resolveAuxTarget）。
    * 输出上限压到 `SUMMARY_MAX_TOKENS`，不让压缩本身变成一个昂贵的请求。
    *
    * 刻意**不走** retry 分类器：这条路失败只需降级到本地修剪，
    * 为它引入退避重试会让「压缩」在最需要它的时候多等好几秒。
    */
-  private async runSummaryRequest(
-    handle: LLMHandle,
-    model: ResolvedModel,
-    body: string,
-    signal: AbortSignal
-  ): Promise<string> {
+  private async runSummaryRequest(target: AuxTarget, body: string, signal: AbortSignal): Promise<string> {
     return this.runAuxiliaryTextRequest(
-      handle,
-      model,
+      target,
       {
         systemPrompt: SUMMARY_SYSTEM_PROMPT,
         userMessage: buildSummaryUserMessage(body),
@@ -1254,20 +1541,19 @@ export class ReactRuntime implements AgentRuntime {
    * 比如以后想给它们都加超时，改一处忘一处的后果是「标题会挂住、摘要不会」。
    */
   private async runAuxiliaryTextRequest(
-    handle: LLMHandle,
-    model: ResolvedModel,
+    target: AuxTarget,
     req: { systemPrompt: string; userMessage: string; maxTokens: number },
     signal: AbortSignal
   ): Promise<string> {
-    const stream = handle.models.stream(
-      model,
+    const stream = target.handle.models.stream(
+      target.model,
       {
         systemPrompt: req.systemPrompt,
         messages: [{ role: 'user', content: req.userMessage, timestamp: Date.now() }],
         // 不带工具：辅助请求必须是一次纯文本往返，不能又触发工具调用
         tools: []
       },
-      { apiKey: this.options.apiKey, maxTokens: req.maxTokens, signal }
+      { apiKey: target.apiKey, maxTokens: req.maxTokens, signal }
     )
     let text = ''
     for await (const ev of stream) {
@@ -1291,8 +1577,7 @@ export class ReactRuntime implements AgentRuntime {
    * 因为一次辅助请求失败而影响用户真正关心的任务结果。
    */
   private async generateTitle(
-    handle: LLMHandle,
-    model: ResolvedModel,
+    target: AuxTarget,
     input: RunInput,
     out: EventStream<AgentEvent>,
     signal: AbortSignal
@@ -1336,8 +1621,7 @@ export class ReactRuntime implements AgentRuntime {
 
     try {
       const raw = await this.runAuxiliaryTextRequest(
-        handle,
-        model,
+        target,
         {
           systemPrompt: titleSystemPrompt(settings.title.targetChars),
           userMessage: buildTitleUserMessage(sourceTexts),
@@ -1671,7 +1955,7 @@ export function extractPlan(text: string): string[] {
 }
 
 /** v1.5：提示词拼装已移到 ./llm/prompt.ts，这里保留同名导出以免调用方迁移 */
-export { buildAgentSystemPrompt } from './llm/prompt'
+export { buildAgentSystemPrompt, buildSubagentSystemPrompt, buildToolSearchPromptBlock } from './llm/prompt'
 
 /**
  * 会话树祖先链 → pi-ai 消息。

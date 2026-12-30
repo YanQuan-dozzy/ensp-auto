@@ -288,13 +288,30 @@ export function normalizeAgentSettings(raw: RawAgentSettings | undefined): Agent
 
   const wanted = typeof r.activeProfileId === 'string' ? r.activeProfileId : ''
   const activeProfileId = profiles.some((p) => p.id === wanted) ? wanted : profiles[0]!.id
+  // v2.32：辅助档案必须指向现有档案；无效/为空时不落这个键（保持旧设置对象形状不变）
+  const auxWanted = typeof r.auxProfileId === 'string' ? r.auxProfileId : ''
+  const auxProfileId = auxWanted && profiles.some((p) => p.id === auxWanted) ? auxWanted : ''
 
   return {
     runtime: r.runtime === 'mock' ? 'mock' : 'react',
     profiles,
     activeProfileId,
+    ...(auxProfileId ? { auxProfileId } : {}),
     systemPrompt: typeof r.systemPrompt === 'string' ? r.systemPrompt : ''
   }
+}
+
+/**
+ * v2.32：解析辅助任务档案（标题 / 摘要）。
+ *
+ * 返回 null 表示未指定或指向已不存在的档案 —— 调用方回退到活跃档案。
+ * 稳定引用：与 activeProfile 一致，不做 clone。
+ */
+export function auxProfileOf(agent: AgentSettings): ModelProfile | null {
+  const id = typeof agent?.auxProfileId === 'string' ? agent.auxProfileId : ''
+  if (!id) return null
+  const list = Array.isArray(agent?.profiles) ? agent.profiles : []
+  return list.find((p) => p && p.id === id) ?? null
 }
 
 /**

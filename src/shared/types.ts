@@ -678,6 +678,13 @@ export interface AgentSettings {
   profiles: ModelProfile[]
   /** 当前生效档案的 id；无效时按 profiles[0] 兜底 */
   activeProfileId: string
+  /**
+   * v2.32：辅助任务（会话标题、上下文摘要）使用的模型档案 id。
+   *
+   * 留空 / 未设置 = 跟随当前活跃档案（旧行为）。指向不存在的档案时同样按未设置处理。
+   * 只对「错误答案容易发现、且不该花大模型钱」的辅助请求生效：主对话永远用活跃档案。
+   */
+  auxProfileId?: string
   /** v1.5：用户自定义指令，追加在基础系统提示词之后（提示词增强的常驻部分） */
   systemPrompt: string
 }

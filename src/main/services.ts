@@ -12,7 +12,7 @@ import type { AgentEvent, GateDecision, McpServerStatus, SessionNode, Settings }
 import type { QuestionAnswers, TodoItem } from '@shared/interaction'
 import type { GoalArchivePayload } from '@shared/api'
 import { EVENT } from '@shared/channels'
-import { activeProfile } from '@shared/profiles'
+import { activeProfile, auxProfileOf } from '@shared/profiles'
 import { accumulateUsage, EMPTY_TURN_USAGE, type TurnUsage } from '@shared/turn-usage'
 import { createStores, storageDirs } from './services/stores'
 import { builtinTools, createAgentDeps } from './services/agent-wiring'
@@ -318,12 +318,16 @@ export class Services {
       })
     }
     if (wantReact && apiKey) {
+      // v2.32：辅助任务（标题/摘要）可单独指定更轻量的档案；没配密钥或档案失效时回退活跃档案
+      const auxProfile = auxProfileOf(settings.agent)
+      const auxKey = auxProfile ? getApiKey(auxProfile.id) : ''
       return {
         runtime: new ReactRuntime(this.agentDeps(emitEvent), {
           apiKey,
           // v1.6：permission.confirmDanger 关掉时，危险工具不再弹闸门 —— 语义是「直接执行」
           // （与界面横幅一致），不是「一律拒绝」；跳过确认的事实会写进 tool_end 摘要。
-          allowDangerousWithGate: settings.permission.confirmDanger
+          allowDangerousWithGate: settings.permission.confirmDanger,
+          ...(auxProfile && auxKey ? { aux: { profile: auxProfile, apiKey: auxKey } } : {})
         }),
         kind: 'react'
       }

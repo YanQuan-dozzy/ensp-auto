@@ -402,10 +402,11 @@ test('T1.8 MCP 出口：danger 工具既不列出也不允许调用', () => {
   for (const h of hidden) {
     assert.equal(exposed.includes(h.name), false, `${h.name} 声明了不外露，就必须真的不出现`)
   }
-  // 当前刻意不外露的只有 read_image —— 钉住它，免得将来有人顺手把别的工具也藏起来
+  // 当前刻意不外露的是：read_image（结果只有进程内模型能消费）、tool_search / load_skill /
+  // delegate_investigation（v2.31/v2.32 的进程内上下文工具，外部出口没有对应通道）
   assert.deepEqual(
-    hidden.map((t) => t.name),
-    ['read_image']
+    hidden.map((t) => t.name).sort(),
+    ['delegate_investigation', 'load_skill', 'read_image', 'tool_search']
   )
 })
 

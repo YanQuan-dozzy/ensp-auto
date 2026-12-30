@@ -1,6 +1,9 @@
 import { Type, type TSchema } from '@earendil-works/pi-ai'
 import type { RiskLevel, Settings, ToolResult, ToolScope } from '@shared/types'
 import type { QuestionAnswers, QuestionItem } from '@shared/interaction'
+import type { ToolCatalogEntry } from '@shared/tool-search'
+import type { SubagentRequest, SubagentResult } from '@shared/subagent'
+import type { SkillContent } from '../skills/prompt'
 import type { SshCredentialMeta } from '@shared/api'
 import type { SessionManager } from '../core/session/SessionManager'
 import type { TodoStore } from '../core/todo/store'
@@ -84,6 +87,28 @@ export interface ToolContext {
   }
   /** v2.0：SSH 已保存连接摘要（只回 meta 不含密码；由 Services 注入，避免工具层依赖凭据库） */
   sshCredentials?: () => SshCredentialMeta[]
+  /**
+   * v2.31：工具按需加载 —— 可供 `tool_search` 检索的完整工具目录（运行时注入）。
+   *
+   * 缺省（对外 MCP 出口 / 单测的极简 fake ctx）时 `tool_search` 返回 UNSUPPORTED：
+   * 目录只对「代理视角」有意义，外部出口没有核心/延迟工具之分。
+   */
+  toolCatalog?: () => readonly ToolCatalogEntry[]
+  /** v2.31：当前已对模型可见的工具名（`tool_search` 用来区分「新加载」与「已可用」） */
+  activeToolNames?: () => readonly string[]
+  /**
+   * v2.31：已启用技能（`load_skill` 的唯一出口）。
+   *
+   * 技能正文改为按需读取后，正文只经这里交给工具层；缺省 = 当前出口没有技能通道。
+   */
+  skills?: () => readonly SkillContent[]
+  /**
+   * v2.32：只读子代理通道（`delegate_investigation` 的唯一出口）。
+   *
+   * 由进程内代理运行时注入：它负责创建隔离上下文的只读子运行时、限制工具白名单与轮次，
+   * 并把压缩报告交回。缺省（对外 MCP 出口 / 单测替身）时工具返回 UNSUPPORTED。
+   */
+  runReadOnlySubagent?: (req: SubagentRequest) => Promise<SubagentResult>
   signal?: AbortSignal
 }
 

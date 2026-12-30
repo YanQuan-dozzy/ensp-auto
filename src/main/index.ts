@@ -124,9 +124,11 @@ function createWindow(): BrowserWindow {
     minWidth: 1024,
     minHeight: 640,
     show: false,
-    frame: false, // 隐藏原生系统标题栏与控制按钮，由页面顶部栏托管
+    // 隐藏原生系统标题栏与控制按钮，由页面顶部栏托管
+    // v2.33：底色跟随已保存主题（与 styles/theme.css 的 --bg-base 一致），浅色主题启动不再闪深底
+    frame: false,
     autoHideMenuBar: true,
-    backgroundColor: '#0f111a',
+    backgroundColor: services?.store.getSettings().theme === 'light' ? '#f6f8fa' : '#0b0d14',
     title: 'eNSPAuto',
     icon,
     webPreferences: {

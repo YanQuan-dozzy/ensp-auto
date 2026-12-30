@@ -63,6 +63,8 @@ const TOOL_CATEGORY: Record<string, ToolCategory> = {
   // v2.12（F1/F4）：查本地命令词典 / 读拓扑做规划 —— 都不下发配置、不改状态
   lookup_vrp_command: 'read',
   plan_experiment: 'read',
+  // v2.31：技能正文按需读取（load_skill）—— 读一份操作手册，归「读」
+  load_skill: 'read',
 
   // —— 搜索 ——
   scan_devices: 'search',
@@ -111,6 +113,10 @@ const TOOL_CATEGORY: Record<string, ToolCategory> = {
 
   // —— 交互（ask_user_question：向用户提问，不属于读/写/执行任何一类）——
   ask_user_question: 'other',
+  // v2.31：工具检索是元操作，不属于读/写/执行任何一类
+  tool_search: 'other',
+  // v2.32：子代理委派是元操作（结果是一份报告，不直接读设备）
+  delegate_investigation: 'other',
 
   // —— 验证 ——
   verify_ping: 'verify',

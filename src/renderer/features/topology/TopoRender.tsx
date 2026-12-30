@@ -57,7 +57,12 @@ export type { NodePortHandle, LinkPortMaps } from './portSlots'
 import { routeToPath, snapRouteToHandles, type LinkRoute } from './topoRouting'
 import type { TopologyBlock } from './autoLayout'
 import { alignNodeSizes, centerToTopLeft } from './layoutGrid'
+import { ROLE_LABEL } from './topologyLabels'
 import type { PortOffsetSide } from '@shared/topology-ports'
+
+// v2.33：标签数据已抽到纯模块 topologyLabels（布局/尺寸估算共用），这里保留同名再出口，
+// 既有导入点（TopologyToolbar / TopoOverlays 等）无需迁移。
+export { ROLE_LABEL } from './topologyLabels'
 import { isDashedLineType, linkIdentity, linkPairKey } from '@shared/topology-link'
 
 export interface TopoNodeData {
@@ -85,17 +90,6 @@ export interface TopoNodeData {
   [key: string]: unknown
 }
 
-
-export const ROLE_LABEL: Record<TopologyRole, string> = {
-  router: '路由器',
-  switch: '交换机',
-  firewall: '防火墙',
-  wlan: '无线局域网',
-  server: '服务器',
-  cloud: '云 / 其他设备',
-  pc: '终端',
-  unknown: '未知'
-}
 
 export const NODE_COLOR: Record<TopologyRole, string> = {
   router: 'var(--agent)',

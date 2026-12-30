@@ -8,7 +8,7 @@
  * 估小的后果是连线穿过设备框，估大只是多留一点空隙。
  */
 import type { TopologyRole } from '@shared/types'
-import { ROLE_LABEL } from './TopoRender'
+import { ROLE_LABEL } from './topologyLabels'
 
 export interface NodeSize {
   w: number

@@ -35,6 +35,9 @@ import { planExperiment } from './experiment'
 import { checkExperiment } from './check'
 import { rollbackTask } from './rollback-task'
 import { readImage } from './image'
+import { toolSearch } from './search'
+import { loadSkill } from './load-skill'
+import { delegateInvestigation } from './subagent'
 
 /**
  * 注册的工具集。
@@ -117,7 +120,13 @@ export const TOOLS: readonly ToolSpec[] = [
   // v2.12（F5）：一键整体回滚（任务快照清单 → 单次闸门 + 逐台回滚）
   rollbackTask,
   // v2.20：设备配置命令报告导出（只读变更记录 → 实验交付物 markdown）
-  exportChangeReport
+  exportChangeReport,
+  // v2.31：上下文工程 —— 工具按需加载（tool_search）+ 技能渐进披露（load_skill）。
+  // 两者都不改设备状态；工具总数超过阈值时由运行时只下发核心工具，其余经 tool_search 激活
+  toolSearch,
+  loadSkill,
+  // v2.32：只读调查子代理（上下文隔离）—— 跨设备长输出的只读排查交给隔离子代理，只回传压缩结论
+  delegateInvestigation
 ] as readonly ToolSpec[]
 
 export function toolMap(): Map<string, ToolSpec> {

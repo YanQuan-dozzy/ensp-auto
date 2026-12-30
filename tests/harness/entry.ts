@@ -147,6 +147,10 @@ export { topologyToXml, writeTopoFile, stableGuid } from '../../src/main/core/to
 export { findTopologyFiles, defaultSearchRoots } from '../../src/main/core/topology/findFiles'
 export { TOOLS } from '../../src/main/tools/index'
 export { toLLMTools, toMcpTools, normalizeToolSchema, Type } from '../../src/main/tools/registry'
+// v2.31：工具按需加载（tool_search）+ 技能渐进披露（load_skill）
+export { toolSearch } from '../../src/main/tools/search'
+export { loadSkill, SKILL_LOAD_MAX_CHARS } from '../../src/main/tools/load-skill'
+export { delegateInvestigation } from '../../src/main/tools/subagent'
 
 // —— v1.2：ensp-mcp 借鉴（参考配置学习 + 结构化验证） ——
 
@@ -230,7 +234,7 @@ export {
 } from '../../src/main/core/session-tree/troubleshoot'
 // v2.2：会话树节点 → 界面消息（历史载入时「思考」行能否还原，靠这条映射）
 export { nodesToMessages, formatMessageTime } from '../../src/renderer/stores/storeUtil'
-export { historyToMessages, appendQueuedUserMessages, extractPlan, buildAgentSystemPrompt } from '../../src/main/agent/react.runtime'
+export { historyToMessages, appendQueuedUserMessages, extractPlan, buildAgentSystemPrompt, buildSubagentSystemPrompt, buildToolSearchPromptBlock } from '../../src/main/agent/react.runtime'
 export { ReactRuntime } from '../../src/main/agent/react.runtime'
 export type { ReactRuntimeOptions } from '../../src/main/agent/react.runtime'
 export { createMcpServer } from '../../src/main/mcp/server'
@@ -339,6 +343,7 @@ export {
 } from '../../src/main/skills/parse'
 export {
   buildSkillPrompt,
+  buildSkillIndex,
   SKILL_PROMPT_MAX_CHARS,
   // v2.12（F12）：按上下文目录过滤技能
   normalizeDir,
@@ -396,6 +401,7 @@ export {
   upgradeAgentDefaults,
   activeProfile,
   activeProfileOf,
+  auxProfileOf,
   withActiveProfile,
   removeProfile,
   enabledProfiles,
@@ -796,6 +802,49 @@ export {
   describeCategory,
   describeToolSummary
 } from '../../src/shared/tool-summary'
+
+// —— v2.31：工具按需加载（渐进式工具披露）——
+
+export {
+  TOOL_SEARCH_NAME,
+  LOAD_SKILL_NAME,
+  TOOL_SEARCH_THRESHOLD,
+  TOOL_SEARCH_DEFAULT_LIMIT,
+  TOOL_SEARCH_MAX_LIMIT,
+  CORE_TOOL_NAMES,
+  TOOL_META,
+  isCoreTool,
+  shouldDeferTools,
+  buildToolCatalog,
+  queryTokens,
+  rankTools
+} from '../../src/shared/tool-search'
+
+// —— v2.31：收尾验证提醒（verification loop）——
+
+export {
+  CONFIG_WRITE_TOOLS,
+  VERIFY_TOOLS,
+  emptyVerifyTracker,
+  observeVerifyOutcome,
+  shouldNudgeVerify,
+  markVerifyNudged,
+  buildVerifyNudgeMessage
+} from '../../src/shared/verify-loop'
+
+// —— v2.32：不可信内容策略（安全）+ 只读子代理（上下文隔离）——
+
+export { UNTRUSTED_CONTENT_POLICY, untrustedResultMarker } from '../../src/shared/untrusted'
+export {
+  SUBAGENT_TOOL_NAME,
+  SUBAGENT_MAX_ROUNDS,
+  SUBAGENT_TIMEOUT_MS,
+  SUBAGENT_REPORT_MAX_CHARS,
+  SUBAGENT_TASK_MAX_CHARS,
+  SUBAGENT_READONLY_TOOLS,
+  subagentTools,
+  capSubagentReport
+} from '../../src/shared/subagent'
 
 // —— v2.12：命令知识库（F1）+ 实验规划器（F4）+ 消息删除/重新生成的纯函数 ——
 

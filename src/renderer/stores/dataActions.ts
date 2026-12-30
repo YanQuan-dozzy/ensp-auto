@@ -129,14 +129,19 @@ export function dataActions(
         applyTheme(settings.theme)
         set({ settings, hasApiKey, configuredProfileIds, ready: true })
 
-        const topology = await window.api.topology.get()
+        // v2.33：彼此独立的启动加载改为并行（之前 6 次 IPC 串行 await，慢盘/大历史时
+        // 首屏可交互被逐个放大）。各 load* 自己内部兜底错误，互不依赖；
+        // topology.get 失败仍按启动失败处理（与旧行为一致）。
+        const [topology] = await Promise.all([
+          window.api.topology.get(),
+          get().loadSessions(),
+          get().loadSkills(),
+          get().loadMcpServers(),
+          // v2.8：查一次可续跑会话（启动提示「继续上次任务」）
+          get().loadResumable(),
+          get().refreshDevices()
+        ])
         set({ topology })
-        await get().loadSessions()
-        await get().loadSkills()
-        await get().loadMcpServers()
-        // v2.8：查一次可续跑会话（启动提示「继续上次任务」）
-        await get().loadResumable()
-        await get().refreshDevices()
       } catch (e) {
         // 启动失败不白屏：把错误亮给用户并提供重试
         set({ startupError: e instanceof Error ? e.message : String(e), ready: false })

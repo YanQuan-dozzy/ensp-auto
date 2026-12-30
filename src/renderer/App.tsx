@@ -1,18 +1,51 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode
+} from 'react'
 import { useApp } from '@/stores/app'
 import { activeProfileOf } from '@shared/profiles'
 import { EVENT } from '@shared/channels'
 import type { AppInfoPayload, WindowStatePayload } from '@shared/api'
 import { DevicePanel } from '@/features/devices/DevicePanel'
-import { TerminalPane } from '@/features/terminal/TerminalPane'
 import { AgentPanel } from '@/features/agent/AgentPanel'
 import { GateDialog } from '@/features/agent/GateDialog'
 import { QuestionDialog } from '@/features/agent/QuestionDialog'
-import { SettingsDialog } from '@/features/settings/SettingsDialog'
-import { TopologyCanvas } from '@/features/topology/TopologyCanvas'
-import { SkillsPanel } from '@/features/skills/SkillsPanel'
-import { ChangeTimeline } from '@/features/changes/ChangeTimeline'
-import { TracePanel } from '@/features/trace/TracePanel'
+
+/**
+ * v2.33：重面板按需加载 + 首次访问后保活（项目级性能优化）。
+ *
+ * 之前 TopologyCanvas（@xyflow/react）、TerminalPane（@xterm）、TracePanel、
+ * ChangeTimeline、SettingsDialog 全部静态 import —— 构建成单个 2.4MB 入口 chunk，
+ * 启动时哪怕只显示终端页，也要解析/执行整个拓扑与设置代码，且隐藏面板还会在
+ * 挂载时发 IPC 拉数据（变更列表、会话树、终端缓冲）。
+ *
+ * 现在：组件用动态 import 分包；App 只挂载「当前页 + 访问过的页」（见 mountedTabs），
+ * 首次切到某页才开始加载该 chunk 并挂载（保持既有的保活语义 —— 切走不卸载）。
+ */
+const TerminalPane = lazy(() =>
+  import('@/features/terminal/TerminalPane').then((m) => ({ default: m.TerminalPane }))
+)
+const TopologyCanvas = lazy(() =>
+  import('@/features/topology/TopologyCanvas').then((m) => ({ default: m.TopologyCanvas }))
+)
+const TracePanel = lazy(() =>
+  import('@/features/trace/TracePanel').then((m) => ({ default: m.TracePanel }))
+)
+const ChangeTimeline = lazy(() =>
+  import('@/features/changes/ChangeTimeline').then((m) => ({ default: m.ChangeTimeline }))
+)
+const SkillsPanel = lazy(() =>
+  import('@/features/skills/SkillsPanel').then((m) => ({ default: m.SkillsPanel }))
+)
+const SettingsDialog = lazy(() =>
+  import('@/features/settings/SettingsDialog').then((m) => ({ default: m.SettingsDialog }))
+)
 import {
   DEFAULT_SHORTCUTS_MAP,
   formatKeys,
@@ -93,6 +126,18 @@ export function App(): ReactNode {
   const [leftW, setLeftW] = useState(settings.panels.left)
   const [rightW, setRightW] = useState(settings.panels.right)
   const dragging = useRef<'left' | 'right' | null>(null)
+  /**
+   * v2.33：已挂载过的标签页。初始只含当前页（默认是终端）；切到某页才首次挂载，
+   * 之后保持挂载（切走仅 display:none），保留原有保活语义与状态。
+   */
+  const [mountedTabs, setMountedTabs] = useState<ReadonlySet<string>>(
+    () => new Set<string>([activeTab])
+  )
+  useEffect(() => {
+    setMountedTabs((prev) => (prev.has(activeTab) ? prev : new Set(prev).add(activeTab)))
+  }, [activeTab])
+  /** 当前页立即挂载（不等 effect），访问过的页继续保活 */
+  const tabMounted = (tab: string): boolean => tab === activeTab || mountedTabs.has(tab)
 
   const effShortcuts = useMemo(
     () => getEffectiveShortcuts(settings.shortcuts),
@@ -655,34 +700,54 @@ export function App(): ReactNode {
 
               `SkillsPanel` 保持卸载 —— 它是纯列表、无内部状态，重挂载代价可忽略。
             */}
-            <div
-              className="col"
-              style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'topology' ? 'flex' : 'none' }}
-            >
-              <TopologyCanvas />
-            </div>
-            {activeTab === 'skills' ? <SkillsPanel /> : null}
-            <div
-              className="col"
-              style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'changes' ? 'flex' : 'none' }}
-            >
-              <ChangeTimeline />
-            </div>
-            <div
-              className="col"
-              style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'trace' ? 'flex' : 'none' }}
-            >
-              <TracePanel />
-            </div>
+            {tabMounted('topology') && (
+              <div
+                className="col"
+                style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'topology' ? 'flex' : 'none' }}
+              >
+                <Suspense fallback={<div className="empty">正在加载拓扑画布…</div>}>
+                  <TopologyCanvas />
+                </Suspense>
+              </div>
+            )}
+            {activeTab === 'skills' ? (
+              <Suspense fallback={<div className="empty">正在加载技能库…</div>}>
+                <SkillsPanel />
+              </Suspense>
+            ) : null}
+            {tabMounted('changes') && (
+              <div
+                className="col"
+                style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'changes' ? 'flex' : 'none' }}
+              >
+                <Suspense fallback={<div className="empty">正在加载变更时间线…</div>}>
+                  <ChangeTimeline />
+                </Suspense>
+              </div>
+            )}
+            {tabMounted('trace') && (
+              <div
+                className="col"
+                style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'trace' ? 'flex' : 'none' }}
+              >
+                <Suspense fallback={<div className="empty">正在加载执行轨迹…</div>}>
+                  <TracePanel />
+                </Suspense>
+              </div>
+            )}
             {/* v1.8：终端保活 —— 切走用 CSS 隐藏而不是卸载，避免 xterm 滚动缓冲（10000 行）
                 随切 tab 丢失；xterm 在 display:none 期间仍积累写入，ResizeObserver 在
-                显示时重新 fit 尺寸 */}
-            <div
-              className="col"
-              style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'terminal' ? 'flex' : 'none' }}
-            >
-              <TerminalPane />
-            </div>
+                显示时重新 fit 尺寸。v2.33 起首次访问才动态加载 xterm 并挂载 */}
+            {tabMounted('terminal') && (
+              <div
+                className="col"
+                style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'terminal' ? 'flex' : 'none' }}
+              >
+                <Suspense fallback={<div className="empty">正在加载终端…</div>}>
+                  <TerminalPane />
+                </Suspense>
+              </div>
+            )}
           </div>
         )}
 
@@ -740,7 +805,11 @@ export function App(): ReactNode {
       <GateDialog />
       {/* v2.7：结构化提问 / 计划模式方案评审 —— 与闸门同样会打断界面，但语义是「收集内容」 */}
       <QuestionDialog />
-      {settingsOpen ? <SettingsDialog onClose={() => setSettingsOpen(false)} /> : null}
+      {settingsOpen ? (
+        <Suspense fallback={null}>
+          <SettingsDialog onClose={() => setSettingsOpen(false)} />
+        </Suspense>
+      ) : null}
     </div>
   )
 }

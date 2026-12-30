@@ -119,3 +119,28 @@ function buildSkillBlock(s: SkillContent): string {
   lines.push('', s.content.trim())
   return lines.join('\n')
 }
+
+/**
+ * 技能目录（渐进披露，v2.31）—— 只列名称与描述，正文由 `load_skill` 按需读取。
+ *
+ * 为什么单独一条路径而不是改 buildSkillPrompt：用户启用的技能可能是几千字的
+ * 操作手册，全部正文进 system prompt 会稀释注意力、并在每次技能变动时击穿缓存。
+ * 同族 Agent（Claude Code Skills）的做法是「目录常驻、正文按需」：模型据描述判断
+ * 命中哪个技能，再取正文。注意这里刻意用命令式措辞要求模型**先读正文再动手** ——
+ * 措辞太软时模型会凭描述猜测手册内容。
+ */
+export function buildSkillIndex(skills: readonly SkillContent[]): string {
+  const enabled = skills.filter((s) => (s.name || '').trim() && (s.content || '').trim())
+  if (enabled.length === 0) return ''
+  const lines = enabled.map((s) => {
+    const desc = (s.description || '').replace(/\s+/g, ' ').trim()
+    return `- ${s.name.trim()}${desc ? `：${desc}` : '（无描述）'}`
+  })
+  return (
+    '\n\n# 已启用技能（目录）\n\n' +
+    '以下技能是用户当前启用的操作手册。为节省上下文，这里只列出名称与描述；' +
+    '**当任务属于某项技能描述的范围、或用户点名要用某个技能时，必须先调用 load_skill 工具' +
+    '（name 传技能名）读取完整正文，再严格按正文执行**，不要凭描述猜测正文内容。\n\n' +
+    lines.join('\n')
+  )
+}

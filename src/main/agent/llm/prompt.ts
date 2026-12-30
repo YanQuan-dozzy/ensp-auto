@@ -1,4 +1,6 @@
-import { buildSkillPrompt, type SkillContent } from '../../skills/prompt'
+import { buildSkillIndex, buildSkillPrompt, type SkillContent } from '../../skills/prompt'
+import { UNTRUSTED_CONTENT_POLICY } from '@shared/untrusted'
+import { SUBAGENT_MAX_ROUNDS } from '@shared/subagent'
 
 /**
  * 代理系统提示词（v1.5 抽出成独立模块，便于单测与被「一键增强提示词」复用同一套口径）。
@@ -66,6 +68,12 @@ export const BASE_SYSTEM_PROMPT = `你是 eNSP 网络实验代理。用户用自
     长实验用任务清单跟踪进度（清单跨轮次保留、用户也能看到），跑到一半别把计划丢了。
     轮次真的快用完时系统会提醒你，收到提醒就收尾：做完当前动作、给出结论与未完成项。
 
+14. 跨多台设备的只读排查（逐台收集接口/路由/邻居/日志并汇总）如果过程输出会很长，
+    可以用 delegate_investigation 交给只读子代理（先用 tool_search 搜索加载）：
+    它看不到当前对话，task 里要写清目标、设备名/ID、要收集的证据与输出要求；
+    子代理只读、不能下发配置，收到报告后要核对关键点再下结论。
+    单台设备的简单查询直接自己做，不要委派。
+
 判定纪律：
 - 工具返回 ok=false 时，说明操作失败了。读 error.code 与 error.raw 判断原因，
   改道或修正后重试，不要假设失败的操作其实成功了。
@@ -77,7 +85,9 @@ export const BASE_SYSTEM_PROMPT = `你是 eNSP 网络实验代理。用户用自
 - 用中文，简洁、结构化。涉及配置变更时列出改了什么、依据哪次快照。
 - 不要复述工具原始回显，用你的话总结结论。
 - 任务开始时先用一到三句话说明你的计划。
-- 任务结束时给一段结论：做了什么、结果如何、还有什么没做到（含被拒绝或失败的操作）。`
+- 任务结束时给一段结论：做了什么、结果如何、还有什么没做到（含被拒绝或失败的操作）。` +
+  '\n\n' +
+  UNTRUSTED_CONTENT_POLICY
 
 /** 设置里用户自定义指令在提示词里的标题（UI 也复用这句文案，避免两处漂移） */
 export const CUSTOM_PROMPT_HEADING = '用户自定义指令'
@@ -144,8 +154,70 @@ export const PLAN_MODE_PROMPT_BLOCK = `
 
 方案之后**不要再执行**，直接停下 —— 用户会看到一份评审卡决定是否批准。`
 
+/**
+ * v2.32：只读调查子代理的系统提示词。
+ *
+ * 子代理看不到主对话，只收到委派任务；它必须自己收集证据并回传**压缩后的结论**，
+ * 而不是复述大段回显。轮次有硬上限（SUBAGENT_MAX_ROUNDS），提示里写明让它高效收尾。
+ * 不可信内容策略与主代理共用同一份口径 —— 设备回显里的注入对子代理同样生效。
+ */
+export const SUBAGENT_SYSTEM_PROMPT =
+  `你是 eNSP 网络实验的只读调查子代理。主代理把一项**只读**调查委派给你，你在自己的上下文里完成它，并回传一份压缩后的结论。
+
+可用工具只有只读类：不能下发配置、不能改设备状态、不能连接设备、不能向用户提问，也不要尝试绕过这些限制。
+工作方式：
+1. 先用 list_devices / get_device_context 了解可用设备与当前状态；只对已连接设备工作，
+   遇到未连接设备在报告里注明，不要自行连接。
+2. 需要某项能力而工具列表里没有时，用 tool_search 按关键词加载（例如「验证路由」「收集诊断」）；不要臆造工具名。
+3. 围绕委派的问题收集证据：优先用结构化 verify_* 工具与精准的 display 命令，避免重复执行同一调用。
+4. 只回传结论，不要复述大段原始回显。每条结论都要有依据：设备名/ID、命令或工具、关键数值
+   （接口、地址、状态、计数）。找不到或证据不足时如实说明，不要猜测。
+5. 轮次上限约 ${SUBAGENT_MAX_ROUNDS} 轮，请高效完成；收到轮次提醒就尽快给出已有结论。
+
+报告格式（Markdown，精炼）：
+- **结论**：要点列表，每点附证据（设备 + 命令/工具 + 关键结果）
+- **异常/风险**：没有就写「未发现」
+- **未完成/证据不足**：没有就写「无」
+- **建议下一步**：只给建议，不执行` +
+  '\n\n' +
+  UNTRUSTED_CONTENT_POLICY
+
+export function buildSubagentSystemPrompt(envContext?: {
+  topologyDir?: string
+  toolSearch?: { coreCount: number; deferredCount: number }
+}): string {
+  const envDir = (envContext?.topologyDir ?? '').trim()
+  const envBlock = envDir
+    ? `\n\n# 环境配置\n- 拓扑工程目录：${envDir}（查看/寻找拓扑文件首选此路径）`
+    : ''
+  const toolSearchBlock = envContext?.toolSearch ? buildToolSearchPromptBlock(envContext.toolSearch) : ''
+  return SUBAGENT_SYSTEM_PROMPT + envBlock + toolSearchBlock
+}
+
 export interface SystemPromptEnvContext {
   topologyDir?: string
+  /**
+   * v2.31：渐进式工具披露已启用（运行时在工具总数超过阈值时打开）。
+   *
+   * 文案只负责「告诉模型有这个机制、怎么用」；真正把工具藏起来的是运行时的
+   * 请求装配 —— 不依赖模型自觉。
+   */
+  toolSearch?: { coreCount: number; deferredCount: number }
+  /** v2.31：已启用技能只注目录，正文用 load_skill 按需读取 */
+  progressiveSkills?: boolean
+}
+
+/** v2.31：工具按需加载的使用说明（只在按需加载启用时拼进系统提示） */
+export function buildToolSearchPromptBlock(info: { coreCount: number; deferredCount: number }): string {
+  const total = info.coreCount + info.deferredCount
+  return (
+    '\n\n# 工具按需加载（tool_search）\n\n' +
+    `本次共有 ${total} 个工具：${info.coreCount} 个常用核心工具已直接可用，其余 ${info.deferredCount} 个默认不占上下文。\n` +
+    '- 当前工具列表里没有你要用的能力时（验证、拓扑导入导出、模板任务、诊断、知识库、报告、外部 MCP 等），' +
+    '先调用 tool_search，用中文或英文描述要完成的事（如「验证路由」「导入拓扑文件」「生成实验报告」）。\n' +
+    '- 搜索结果会自动加载匹配的工具，下一轮即可直接调用；一次最多 6 个，可换关键词多次搜索补齐。\n' +
+    '- 搜索加载过的工具在本轮任务内保持可用，不需要重复搜索；不要臆造不在工具列表里的工具名。'
+  )
 }
 
 export function buildAgentSystemPrompt(
@@ -162,5 +234,12 @@ export function buildAgentSystemPrompt(
   const envBlock = envDir
     ? `\n\n# 环境配置\n- 拓扑工程目录：${envDir}（用户配置的 .topo 存放路径，查看/寻找拓扑文件首选此路径）`
     : ''
-  return base + envBlock + customBlock + buildSkillPrompt(skills ?? [])
+  const toolSearchBlock = envContext?.toolSearch
+    ? buildToolSearchPromptBlock(envContext.toolSearch)
+    : ''
+  // v2.31：启用技能在渐进披露下只注目录；正文由 load_skill 按需读取（旧路径保留给无该工具的出口）
+  const skillBlock = envContext?.progressiveSkills
+    ? buildSkillIndex(skills ?? [])
+    : buildSkillPrompt(skills ?? [])
+  return base + envBlock + toolSearchBlock + customBlock + skillBlock
 }

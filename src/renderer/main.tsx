@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client'
 import './styles/global.css'
 import './styles/app.css'
 import { App } from './App'
+import { ErrorBoundary } from './components/ErrorBoundary'
 import { useApp } from './stores/app'
 
 // 不用 StrictMode：开发环境下的双次 effect 会让 xterm 实例被创建两次，
@@ -19,7 +20,11 @@ window.addEventListener('unhandledrejection', (e) => {
   useApp.getState().noteSystemMessage(`出现未处理的错误：${message}`)
 })
 
-createRoot(container).render(<App />)
+createRoot(container).render(
+  <ErrorBoundary>
+    <App />
+  </ErrorBoundary>
+)
 void useApp.getState().init().catch(() => {
   /* init 内部已捕获并写入 startupError，这里只是兜底防未处理拒绝 */
 })

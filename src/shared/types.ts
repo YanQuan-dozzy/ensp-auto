@@ -76,6 +76,8 @@ export interface Device {
   /** 指向加密存储的 SSH 连接条目（ssh 且「保存此连接」时写入） */
   sshCredentialId?: string
   connected: boolean
+  /** 设备真实 sysname（提示符主机名），扫描与自动命名的权威来源 */
+  sysname?: string
   model?: string
   vrpVersion?: string
   view?: ViewKind

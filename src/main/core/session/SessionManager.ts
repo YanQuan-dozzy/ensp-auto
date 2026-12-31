@@ -7,7 +7,10 @@ import {
   parseDeviceId,
   type DeviceTarget
 } from '@shared/transport'
-import { DEFAULT_HOST } from '../telnet/patterns'
+import { AUTH_RE, CONFIRM_RE, DEFAULT_HOST } from '../telnet/patterns'
+import { stripAnsi } from '../telnet/cleaner'
+import { matchPromptTail } from '../telnet/prompt'
+import { sysnameAlias } from './naming'
 import { openChannel, type SshTarget } from '../transport'
 import type { JsonStore } from '../store/store'
 import { DeviceSession, deviceIdOf, type SessionDeps } from './DeviceSession'
@@ -44,6 +47,51 @@ export function probePort(port: number, timeoutMs = 400): Promise<boolean> {
     sock.once('connect', () => finish(true))
     sock.once('timeout', () => finish(false))
     sock.once('error', () => finish(false))
+  })
+}
+
+/**
+ * 只读探测端口上的 VRP 提示符 host（真实 sysname），非 VRP 服务返回 null。
+ * 必要时补一个 CR 唤醒；不发送任何配置命令。
+ */
+export function probeVrpSysname(port: number, timeoutMs = 1500, signal?: AbortSignal): Promise<string | null> {
+  return new Promise<string | null>((resolve) => {
+    let settled = false
+    let nudge: NodeJS.Timeout | null = null
+    const finish = (v: string | null): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (nudge) clearTimeout(nudge)
+      signal?.removeEventListener('abort', onAbort)
+      sock.removeAllListeners('data')
+      sock.on('error', () => {})
+      sock.end()
+      sock.destroy()
+      resolve(v)
+    }
+    const onAbort = (): void => finish(null)
+    const timer = setTimeout(() => finish(null), timeoutMs)
+    signal?.addEventListener('abort', onAbort, { once: true })
+
+    const sock = net.createConnection({ host: DEFAULT_HOST, port })
+    sock.setNoDelay(true)
+    let buf = ''
+    sock.on('data', (chunk) => {
+      buf = (buf + chunk.toString('utf8')).slice(-8192)
+      const clean = stripAnsi(buf)
+      if (CONFIRM_RE.test(clean) || AUTH_RE.test(clean)) return
+      const m = matchPromptTail(clean)
+      if (m && m.info.host) finish(m.info.host)
+    })
+    sock.once('connect', () => {
+      nudge = setTimeout(() => {
+        if (!settled) sock.write('\r')
+      }, 300)
+    })
+    sock.once('timeout', () => finish(null))
+    sock.once('error', () => finish(null))
+    sock.setTimeout(timeoutMs)
   })
 }
 
@@ -205,12 +253,103 @@ export class SessionManager {
     return { transport: 'telnet', host: DEFAULT_TELNET_HOST, port }
   }
 
+  /**
+   * 真实设备扫描（UI「扫描设备」与 scan_devices 工具共用）。
+   * 旧实现只探 TCP 端口，名字直接取持久化旧别名，且非 VRP 进程（如监听 2000 的壁纸服务）
+   * 也会被当成空设备列出。现在对每个可达端口探测真实 sysname 并据此命名。
+   */
   async scan(start: number, end: number, opts: ScanOptions = {}): Promise<Device[]> {
     const ports = await scanPorts(start, end, opts)
-    for (const port of ports) {
-      this.known.set(deviceIdOf(port), this.baseDeviceForTarget(this.telnetTarget(port)))
+    const concurrency = Math.min(opts.concurrency ?? 16, ports.length || 1)
+    const sysnames = new Map<number, string | null>()
+    let cursor = 0
+    const worker = async (): Promise<void> => {
+      for (;;) {
+        if (opts.signal?.aborted) return
+        const idx = cursor++
+        if (idx >= ports.length) return
+        const port = ports[idx]!
+        const session = this.sessions.get(deviceIdOf(port))
+        if (session && !session.isClosed && session.sysname) {
+          sysnames.set(port, session.sysname)
+          continue
+        }
+        sysnames.set(port, await probeVrpSysname(port, opts.timeoutMs ?? 1500, opts.signal))
+      }
     }
-    return ports.map((p) => this.known.get(deviceIdOf(p))!)
+    await Promise.all(Array.from({ length: concurrency }, worker))
+
+    const result: Device[] = []
+    for (const port of ports) {
+      const id = deviceIdOf(port)
+      const session = this.sessions.get(id)
+      if (session && !session.isClosed) {
+        this.refreshOneAlias(session)
+        this.known.set(id, session.toDevice())
+        result.push(this.known.get(id)!)
+        continue
+      }
+      const sysname = sysnames.get(port) ?? null
+      if (!sysname) {
+        this.known.delete(id)
+        if (this.store.getAliasSource(id) !== 'manual' && this.store.getAlias(id)) {
+          this.store.removeAlias(id)
+        }
+        continue
+      }
+      const name =
+        this.store.getAliasSource(id) === 'manual'
+          ? (this.store.getAlias(id) ?? sysnameAlias(sysname, port, this.takenNames(id)))
+          : sysnameAlias(sysname, port, this.takenNames(id))
+      if (this.store.getAliasSource(id) !== 'manual' && this.store.getAlias(id) !== name) {
+        this.store.setAlias(id, name, 'auto')
+      }
+      const prev = this.known.get(id)
+      const dev: Device = {
+        ...(prev ?? this.baseDeviceForTarget(this.telnetTarget(port))),
+        id,
+        port,
+        name,
+        sysname,
+        connected: false
+      }
+      this.known.set(id, dev)
+      result.push(dev)
+    }
+    return result
+  }
+
+  private takenNames(exceptId?: DeviceId): Set<string> {
+    const taken = new Set<string>()
+    for (const [id, d] of this.known) {
+      if (id !== exceptId) taken.add(d.name.toLowerCase())
+    }
+    for (const id of Object.keys(this.store.getAliases())) {
+      if (id !== exceptId) {
+        const a = this.store.getAlias(id)
+        if (a) taken.add(a.toLowerCase())
+      }
+    }
+    return taken
+  }
+
+  private refreshOneAlias(session: DeviceSession): void {
+    const id = session.id
+    if (this.store.getAliasSource(id) === 'manual') {
+      const current = this.store.getAlias(id)
+      if (current) session.name = current
+      return
+    }
+    if (!session.sysname) return
+    const next = sysnameAlias(session.sysname, session.port, this.takenNames(id))
+    if (next !== this.store.getAlias(id)) {
+      try {
+        this.store.setAlias(id, next, 'auto')
+      } catch (e) {
+        console.warn(`[session] ${id} 自动别名未保存`, e)
+      }
+    }
+    session.name = next
   }
 
   connect(port: number, name?: string, signal?: AbortSignal): Promise<Device> {
@@ -253,20 +392,26 @@ export class SessionManager {
     const signal = caller ? AbortSignal.any([caller, attempt.signal]) : attempt.signal
     this.connecting.set(id, attempt)
     try {
-      const { session, info } = await open(name?.trim() || base.name, signal)
+      const { session } = await open(name?.trim() || base.name, signal)
       if (signal.aborted || this.connecting.get(id) !== attempt || session.isClosed) {
         session.close()
         throw new Error(signal.aborted ? '已取消设备连接' : '连接已关闭')
       }
       // 连接期间用户可能改名。保存最近端口或默认别名失败不应让已建立的连接被报告为失败。
       const saved = this.store.getAlias(id)
-      const host = info.prompt.host
-      const suggested = name?.trim() && name.trim() !== String(target.port) ? name.trim() : host
-      if (saved) session.name = saved
-      else if (suggested && suggested !== id) session.name = suggested
+      const explicit = name?.trim() && name.trim() !== String(target.port) ? name.trim() : undefined
+      if (explicit) {
+        // 调用方显式指定别名 → manual，不被自动命名覆盖
+        session.name = explicit
+      } else if (saved && this.store.getAliasSource(id) === 'manual') {
+        session.name = saved
+      } else {
+        // 自动命名：以握手得到的真实 sysname 为准
+        this.refreshOneAlias(session)
+      }
       try {
         if (target.transport === 'telnet') this.store.rememberPort(target.port)
-        if (!saved && suggested && suggested !== id) this.store.setAlias(id, suggested)
+        if (explicit) this.store.setAlias(id, explicit, 'manual')
       } catch (e) {
         console.warn(`[session] ${id} 已连接，但最近端口或别名未保存`, e)
       }
@@ -293,16 +438,8 @@ export class SessionManager {
     const info = await session.probeVersion(signal)
     if (this.get(deviceId) !== session || signal?.aborted) return undefined
     if (info.model) {
-      const current = this.store.getAlias(deviceId)
-      // 别名还是端口号/宿主名时，用型号替换为更直观的默认名
-      if (!current || /^\d+$/.test(current) || current === 'Huawei') {
-        session.name = `${info.model}-${session.port}`
-        try {
-          this.store.setAlias(deviceId, session.name)
-        } catch (e) {
-          console.warn(`[session] ${deviceId} 型号别名未保存`, e)
-        }
-      }
+      // 型号仅作元数据展示；别名统一由真实 sysname 决定（避免生成 Huawei-2001 这类占位名）
+      this.refreshOneAlias(session)
       this.hooks.onStateChanged(session.toDevice())
     }
     return session.toDevice()
@@ -326,7 +463,7 @@ export class SessionManager {
   rename(deviceId: DeviceId, name: string): Device | undefined {
     const trimmed = name.trim()
     if (!trimmed) return undefined
-    this.store.setAlias(deviceId, trimmed)
+    this.store.setAlias(deviceId, trimmed, 'manual')
     const session = this.sessions.get(deviceId)
     if (session) session.name = trimmed
     const target = parseDeviceId(deviceId)

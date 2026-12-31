@@ -23,10 +23,15 @@ import { structuredCloneSafe } from '@shared/clone'
  * 接口按 KV 抽象，v0.2 换 SQLite 时上层不用改。
  */
 
+/** 别名来源：manual = 用户显式命名（扫描不覆盖）；auto = 系统自动生成 */
+export type AliasSource = 'manual' | 'auto'
+
 interface Persisted {
   version: number
   settings: Settings
   aliases: Record<DeviceId, string>
+  /** 别名来源表（缺省视为 auto：历史持久化的旧别名可在扫描时刷新为真实 sysname） */
+  aliasSources?: Record<DeviceId, AliasSource>
   recentPorts: number[]
 }
 
@@ -137,6 +142,7 @@ export class JsonStore {
         version: PERSIST_VERSION,
         settings: fileVersion < PERSIST_VERSION ? migrateDefaultValues(merged) : merged,
         aliases: parsed.aliases ?? {},
+        aliasSources: parsed.aliasSources ?? {},
         recentPorts: parsed.recentPorts ?? []
       }
       // 迁移过就立刻回写版本号，保证「只跑一次」：否则用户下次主动把值改回旧默认，
@@ -209,16 +215,24 @@ export class JsonStore {
     return this.data.aliases[deviceId]
   }
 
-  setAlias(deviceId: DeviceId, name: string): void {
+  setAlias(deviceId: DeviceId, name: string, source: AliasSource = 'auto'): void {
     this.commit(() => {
       this.data.aliases[deviceId] = name
+      this.data.aliasSources ??= {}
+      this.data.aliasSources[deviceId] = source
     })
+  }
+
+  /** 别名来源（缺省 auto：历史持久化别名视为自动名，扫描时对齐真实 sysname） */
+  getAliasSource(deviceId: DeviceId): AliasSource {
+    return this.data.aliasSources?.[deviceId] === 'manual' ? 'manual' : 'auto'
   }
 
   removeAlias(deviceId: DeviceId): void {
     if (!(deviceId in this.data.aliases)) return
     this.commit(() => {
       delete this.data.aliases[deviceId]
+      if (this.data.aliasSources) delete this.data.aliasSources[deviceId]
     })
   }
 

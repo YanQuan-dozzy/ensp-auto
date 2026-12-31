@@ -70,6 +70,7 @@ export {
   DEVICE_LOCK_TTL_MS,
   type DeviceLockInfo
 } from '../../src/main/core/session/SessionManager'
+export { sysnameAlias } from '../../src/main/core/session/naming'
 export {
   acquireDeviceLock,
   releaseDeviceLock,

@@ -66,6 +66,8 @@ export class DeviceSession {
   readonly transport: Transport
 
   name: string
+  /** 握手时从提示符解析出的真实 sysname */
+  sysname?: string
   model?: string
   vrpVersion?: string
   view: ViewKind = 'other'
@@ -130,6 +132,7 @@ export class DeviceSession {
     const session = new DeviceSession(port, deviceIdOf(port), 'telnet', name, client, deps)
     session.encoding = info.encoding
     session.view = info.prompt.view
+    session.sysname = info.prompt.host || undefined
     return { session, info }
   }
 
@@ -155,6 +158,7 @@ export class DeviceSession {
     )
     session.encoding = info.encoding
     session.view = info.prompt.view
+    session.sysname = info.prompt.host || undefined
     session.sshCredentialId = sshCredentialId
     return { session, info }
   }
@@ -250,6 +254,7 @@ export class DeviceSession {
       port: this.port,
       name: this.name,
       transport: this.transport,
+      ...(this.sysname ? { sysname: this.sysname } : {}),
       ...(this.sshCredentialId ? { sshCredentialId: this.sshCredentialId } : {}),
       connected: !this.isClosed,
       ...(this.model ? { model: this.model } : {}),

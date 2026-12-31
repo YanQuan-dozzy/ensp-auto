@@ -13,7 +13,8 @@ import { genRollbackCommands } from '../core/rollback'
 import { explainVrpError, preflightCommands } from '../core/knowledge/vrp-errors'
 import { ensureSystemView, ensureUserView, type NavSession } from '../core/session/viewNav'
 import { matchPromptTail } from '../core/telnet/prompt'
-import { CONFIRM_RE } from '../core/telnet/patterns'
+import { CONFIRM_RE,
+  FILENAME_PROMPT_RE } from '../core/telnet/patterns'
 import { diffLines } from './command'
 import {
   fail,
@@ -1035,9 +1036,23 @@ export const saveConfiguration: ToolSpec<{ deviceId: string }> = {
       timeoutMs: 15000,
       ...(ctx.signal ? { signal: ctx.signal } : {})
     })
+    // [Y/N] 仍只代答本次 save 的首个确认（保留上游安全约束：二次确认/认证/静默不自动答）。
     let after = r
     if (canConfirm(r, session.awaitingConfirmText, ctx.signal)) {
       after = await session.exec('y', {
+        timeoutMs: 15000,
+        ...(ctx.signal ? { signal: ctx.signal } : {})
+      })
+    }
+    // 交换机 save 的第二段「文件名输入提示」不是 [Y/N] 确认：代答一次空行回车接受默认文件名，
+    // 避免设备一直停在文件名输入上吞掉后续命令。
+    if (
+      !ctx.signal?.aborted &&
+      after.ok &&
+      after.awaitingConfirm &&
+      FILENAME_PROMPT_RE.test(session.awaitingConfirmText || after.confirmText || '')
+    ) {
+      after = await session.exec('', {
         timeoutMs: 15000,
         ...(ctx.signal ? { signal: ctx.signal } : {})
       })

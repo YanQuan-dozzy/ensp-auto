@@ -122,6 +122,17 @@ export const PAGING_TAIL_RE = /-{2,}\s*More\s*-{2,}[ \t]*$/i
 export const CONFIRM_RE =
   /(?:\[\s*[Yy]\s*\/\s*[Nn]\s*\]|\(\s*[Yy]\s*\/\s*[Nn]\s*\)(?:\s*\[\s*[YyNn]\s*\])?)[:：]?\s*$/
 
+/**
+ * VRP 的「保存文件名输入」提示（交换机 save 的第二段交互，如 S5700/S3700）：
+ * - `Please input the file name(*.cfg)[flash:/vrpcfg.cfg]:`
+ * - `请输入文件名(*.cfg)[flash:/vrpcfg.cfg]:`
+ *
+ * 与 [Y/N] 确认提示一样需要挂起队列、交由上层应答（空行回车接受默认文件名），
+ * 否则通信层会走静默收尾，把「停在提示上」误判为命令正常结束。
+ */
+export const FILENAME_PROMPT_RE =
+  /(?:please\s+input\s+the\s+file\s+name|请输入(?:要保存的)?文件名|input\s+the\s+file\s+name)[^\r\n]*[:：]?\s*$/i
+
 /** 认证提示 */
 export const AUTH_RE = /(?:Username|Password)\s*[:：]\s*$/i
 

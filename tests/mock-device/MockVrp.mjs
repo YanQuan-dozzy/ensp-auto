@@ -126,9 +126,14 @@ export class MockVrp {
 
       state.buffer += text
       let idx
-      while ((idx = state.buffer.indexOf('\n')) >= 0) {
-        const line = state.buffer.slice(0, idx).replace(/\r$/, '')
+      // 真机 VRP 以 CR（\r）作为行结束（客户端出站纯 \r）；兼容 \r / \n / \r\n 三种输入
+      while ((idx = state.buffer.search(/[\r\n]/)) >= 0) {
+        const delim = state.buffer[idx]
+        const line = state.buffer.slice(0, idx)
         state.buffer = state.buffer.slice(idx + 1)
+        if ((delim === '\r' && state.buffer[0] === '\n') || (delim === '\n' && state.buffer[0] === '\r')) {
+          state.buffer = state.buffer.slice(1)
+        }
         this.onLine(sock, state, line)
       }
     })

@@ -49,6 +49,7 @@ export {
   DEFAULT_TELNET_OPTIONS,
   PAGING_TAIL_RE,
   CONFIRM_RE,
+  FILENAME_PROMPT_RE,
   AUTH_RE,
   ERROR_PATTERNS
 } from '../../src/main/core/telnet/patterns'

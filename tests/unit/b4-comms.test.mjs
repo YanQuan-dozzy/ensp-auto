@@ -161,7 +161,7 @@ test('N10 出站默认仍是 utf8（未声明设备字符集时字节不变）',
   await client.exec('sysname 测试', { timeoutMs: 150 })
   // 假管道不会回提示符，命令等超时才结算；字节在超时前就已下发
   const sent = ch.text().slice(before)
-  assert.ok(sent.startsWith('sysname 测试\r\n'), `应按 utf8 下发：${JSON.stringify(sent)}`)
+  assert.ok(sent.startsWith('sysname 测试\r') && !sent.includes('\n'), `应按 utf8 以纯 CR 下发（不含 \n）：${JSON.stringify(sent)}`)
   client.close()
 })
 
@@ -171,7 +171,7 @@ test('N10 出站编码跟随显式声明：outboundEncoding=gbk 时按 GBK 下�
   const before = ch.bytes.length
   await client.exec('sysname 测试', { timeoutMs: 150 })
   const sent = ch.bytes.slice(before)
-  const expected = [...encode('sysname 测试\r\n', 'gbk')]
+  const expected = [...encode('sysname 测试\r', 'gbk')]
   assert.deepEqual(sent.slice(0, expected.length), expected, '应按 GBK 下发')
   client.close()
 })
@@ -200,7 +200,7 @@ test('N29 charDelayMs：中断后旧 payload 的剩余字节不再下发（不�
   const idx = text.lastIndexOf('\x03')
   assert.ok(idx >= 0, '中断应向设备发 Ctrl+C')
   assert.equal(text.slice(idx + 1), '', 'Ctrl+C 之后不应再有旧命令的字节')
-  assert.ok('display interface brief\r\n'.startsWith(text.slice(0, idx)), '已发部分必须是原命令的前缀')
+  assert.ok('display interface brief\r'.startsWith(text.slice(0, idx)), '已发部分必须是原命令的前缀')
   client.close()
 })
 

@@ -7,6 +7,7 @@ import { type ByteChannel, connectTcp } from '../transport/ByteChannel'
 import {
   AUTH_RE,
   CONFIRM_RE,
+  FILENAME_PROMPT_RE,
   DEFAULT_HOST,
   DEFAULT_TELNET_OPTIONS,
   PAGING_ADVANCE,
@@ -291,7 +292,7 @@ export class TelnetClient {
     this.nudgeTimer = setTimeout(() => {
       const handshakePending = this.active?.item.kind === 'handshake'
       if (!this.closed && handshakePending && this.channel && this.channel.writable) {
-        this.send(this.outbound('\r\n'))
+        this.send(this.outbound('\r'))
       }
       this.nudgeTimer = null
     }, this.opts.connectNudgeMs)
@@ -636,7 +637,9 @@ export class TelnetClient {
     }
     let payload: Buffer
     try {
-      payload = this.outbound(`${command}\r\n`)
+      // 行结束只发 CR（\r），不发 CRLF —— VRP 把 \r 当命令提交，
+      // 紧随的 \n 会被当成对随后 [Y/N] 确认提示的空应答（默认 n，取消保存/操作）。
+      payload = this.outbound(`${command}\r`)
     } catch (e) {
       // N10：出站编码失败（如声明了 GBK 却遇到无法映射的字符）必须可见，绝不静默替换
       return { ok: false, error: `命令无法按 ${this.outboundEncoding} 编码：${e instanceof Error ? e.message : String(e)}` }
@@ -796,7 +799,19 @@ export class TelnetClient {
       return
     }
 
-    // 3) 认证提示
+    // 3) 文件名输入提示（save 的第二段交互）：同样挂起队列，不静默收尾
+    if (FILENAME_PROMPT_RE.test(tailText)) {
+      this.confirmPaused = true
+      this.confirmPromptText = lastVisibleLine(tailText)
+      this.resolveActive({
+        awaitingConfirm: true,
+        confirmText: this.confirmPromptText,
+        settled: 'quiet'
+      })
+      return
+    }
+
+    // 4) 认证提示
     if (AUTH_RE.test(tailText)) {
       this.confirmPaused = true
       this.confirmPromptText = lastVisibleLine(tailText)

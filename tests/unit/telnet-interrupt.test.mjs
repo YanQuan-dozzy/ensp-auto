@@ -120,7 +120,7 @@ test('硬超时发送中断，迟到回显重新计算静默期，不污染排�
   await sleep(48)
   assert.equal(chan.writtenBufs.length, 2)
   await sleep(60)
-  assert.equal(chan.writtenBufs.at(-1).toString(), 'display second\r\n')
+  assert.equal(chan.writtenBufs.at(-1).toString(), 'display second\r')
   chan.emit('new data\r\n<Huawei>')
   assert.equal((await next).clean, 'new data')
 })
@@ -270,7 +270,7 @@ test('D12：停在 [Y/N] 时的空行回车走队列插队应答（解除挂起�
     assert.equal(r.accepted, true)
     assert.equal(client.isAwaitingConfirm, false, '回车应解除挂起')
     const last = chan.writtenBufs[chan.writtenBufs.length - 1].toString()
-    assert.ok(last.includes('\r\n'), '应答项应经 writeCommand 写出回车（而不是绕过队列直写）')
+    assert.ok(last.includes('\r'), '应答项应经 writeCommand 写出回车（而不是绕过队列直写）')
   } finally {
     client.close()
   }

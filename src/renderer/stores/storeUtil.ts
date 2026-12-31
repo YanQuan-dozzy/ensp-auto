@@ -248,14 +248,12 @@ export function stripAttachmentNote(text: string): string {
   return (idx >= 0 ? text.slice(0, idx) : text).trim()
 }
 
-/** 内容是否指同一条消息（**user 专用**）：先精确比 trim，再退到前 40 字符前缀比。
- *  前缀兜底是为根节点留的：新会话的根节点只存指令前 60 字（`createRoot`），
- *  长指令必然不是全等，但它确实就是这条指令。 */
-function sameContent(a: string, b: string): boolean {
+/** 仅旧版会话根可能只保存了前 60 个字符，其余指令必须全文匹配。 */
+function sameContent(a: string, b: string, isRoot: boolean): boolean {
   const ta = a.trim()
   const tb = b.trim()
   if (ta === tb) return true
-  return ta.length >= 40 && tb.length >= 40 && ta.slice(0, 40) === tb.slice(0, 40)
+  return isRoot && tb.length === 60 && ta.startsWith(tb)
 }
 
 /**
@@ -343,7 +341,7 @@ export function matchTreeNodes(messages: UiMessage[], nodes: SessionNode[]): Map
         m.kind === 'thinking' // 思考段主进程与界面一一对应（空思考不会下发），不另做内容校验
           ? true
           : m.kind === 'user'
-            ? sameContent(stripAttachmentNote(m.text), stripAttachmentNote(n.content))
+            ? sameContent(stripAttachmentNote(m.text), stripAttachmentNote(n.content), n.parentId === null)
             : sameTrimmedText(m.text, n.content)
       if (ok) {
         hit = k + j

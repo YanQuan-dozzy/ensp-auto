@@ -7,6 +7,7 @@ import {
   DeviceSession,
   SnapshotStore,
   ChangeStore,
+  getDeviceContext,
   applyConfig,
   verifyExpectation,
   restoreSnapshot,
@@ -168,6 +169,71 @@ test('apply_config：expectation.command 命中危险清单 → BAD_PARAM 且不
   } finally {
     await teardown()
   }
+})
+
+test('apply_config 在任何设备操作前拒绝无效校验和非字符串命令', async () => {
+  const setupResult = await setup()
+  const { mock, deviceId, ctx, snapshots, teardown } = setupResult
+  try {
+    const before = [...mock.receivedCommands]
+    const base = { deviceId, description: '提前校验', commands: [`interface ${IFACE}`] }
+    const exp = { command: 'display version', expect: 'VRP', mode: 'contains' }
+    for (const patch of [
+      { expectation: { ...exp, mode: 'regex', expect: '[' } },
+      { expectation: { ...exp, command: 'system-view' } },
+      { expectation: { ...exp, times: 1.5 } },
+      { commands: [base.commands[0], null] }
+    ]) {
+      const result = await applyConfig.handler({ ...base, ...patch }, ctx)
+      assert.equal(result.error?.code, 'BAD_PARAM')
+    }
+    assert.deepEqual(mock.receivedCommands, before)
+    assert.equal(snapshots.list(deviceId).length, 0)
+  } finally {
+    await teardown()
+  }
+})
+
+test('进入系统视图未收到完整回显时保留快照，禁止发送配置', async () => {
+  const seen = []
+  const history = []
+  const session = { view: 'user', async exec(cmd) {
+    seen.push(cmd)
+    return cmd === 'system-view'
+      ? okCommand('Entering system view...', { settled: 'quiet', prompt: '' })
+      : okCommand('sysname Huawei')
+  } }
+  const res = await applyConfig.handler({
+    deviceId: 'r1', description: '视图切换', commands: ['sysname Demo']
+  }, {
+    sessions: { get: () => session }, snapshots: { save: () => ({ id: 'baseline', complete: true }) },
+    changes: { add: (change) => history.push(change) }
+  })
+  assert.equal(res.error?.code, 'UNSETTLED')
+  assert.deepEqual(seen, ['display current-configuration', 'system-view'])
+  assert.deepEqual(res.data.applied, [])
+  assert.equal(res.data.snapshotId, 'baseline')
+  assert.equal(history[0].error.code, 'UNSETTLED')
+})
+
+test('下发中途出现不完整回显，停止后续命令并保留已完成项和快照', async () => {
+  const seen = []
+  const history = []
+  const session = { view: 'system', async exec(cmd) {
+    seen.push(cmd)
+    return okCommand('sysname Huawei', { truncated: cmd === 'second' })
+  } }
+  const res = await applyConfig.handler({
+    deviceId: 'r1', description: '测试截断', commands: ['first', 'second', 'third']
+  }, {
+    sessions: { get: () => session }, snapshots: { save: () => ({ id: 'baseline', complete: true }) },
+    changes: { add: (change) => history.push(change) }
+  })
+  assert.equal(res.error?.code, 'TRUNCATED')
+  assert.deepEqual(seen, ['display current-configuration', 'first', 'second'])
+  assert.deepEqual(res.data.applied, ['first'])
+  assert.equal(res.data.snapshotId, 'baseline')
+  assert.equal(history[0].result, 'failed')
 })
 
 test('apply_config：中途失败停在失败点，后续命令不下发', async () => {
@@ -335,6 +401,36 @@ test('apply_config：视图跟踪滞后于设备 → system-view 报错时退回
   }
 })
 
+test('期望校验中止可立即结束重试等待，未执行的查询不再发送', { timeout: 2000 }, async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const session = { exec: async () => {
+    calls++
+    setImmediate(() => controller.abort())
+    return okCommand('等待收敛')
+  } }
+  const result = await verifyExpectation.handler({
+    deviceId: 'd', command: 'display ospf peer', expect: 'Full', mode: 'contains', times: 10
+  }, { signal: controller.signal, sessions: { get: () => session } })
+  assert.equal(result.error?.code, 'ABORTED')
+  assert.equal(calls, 1)
+})
+
+test('缺少完整证据时不能判定 notContains 通过，也不重复发送校验命令', async () => {
+  for (const [fields, code] of [
+    [{ truncated: true }, 'TRUNCATED'], [{ decodeIssues: true }, 'DECODE'],
+    [{ awaitingConfirm: true }, 'BUSY'], [{ settled: 'quiet', prompt: '' }, 'UNSETTLED']
+  ]) {
+    let calls = 0
+    const session = { exec: async () => { calls++; return okCommand('部分回显', fields) } }
+    const result = await verifyExpectation.handler({
+      deviceId: 'd', command: 'display ospf peer', expect: 'Down', mode: 'notContains', times: 2
+    }, { sessions: { get: () => session } })
+    assert.equal(result.error?.code, code)
+    assert.equal(calls, 1)
+  }
+})
+
 test('verify_expectation：三种模式各判一遍', async () => {
   const { deviceId, ctx, teardown } = await setup()
   try {
@@ -496,6 +592,7 @@ test('restore_snapshot：配置与快照一致 → 不弹闸门、无需回滚',
 })
 
 test('restore_snapshot：有差异 → 弹闸门 → 逐条撤销到底', async () => {
+  let restored = false
   const oldCfg = [
     'sysname Huawei',
     '#',
@@ -507,11 +604,11 @@ test('restore_snapshot：有差异 → 弹闸门 → 逐条撤销到底', async 
   ].join('\n')
   const { deviceId, snapshots, changes, ctx, gateCalls, teardown } = await setup({
     handlers: [
-      currentConfigResponse(),
+      { match: /^display current-configuration$/i, respond: () => restored ? { text: oldCfg } : currentConfigResponse().respond() },
       { match: /^undo ip address 10\.0\.0\.2 255\.255\.255\.0$/i, respond: () => ({ text: '' }) },
       { match: /^shutdown$/i, respond: () => ({ text: '' }) },
       { match: /^ip address 10\.0\.0\.1 255\.255\.255\.0$/i, respond: () => ({ text: '' }) },
-      { match: /^description Link-A$/i, respond: () => ({ text: '' }) }
+      { match: /^description Link-A$/i, respond: () => { restored = true; return { text: '' } } }
     ]
   })
   try {
@@ -521,12 +618,45 @@ test('restore_snapshot：有差异 → 弹闸门 → 逐条撤销到底', async 
     assert.equal(gateCalls.length, 1, '主动回滚必须弹闸门')
     assert.equal(gateCalls[0].toolName, 'restore_snapshot')
     assert.equal(res.data.appliedCommands, 6)
+    assert.equal(res.data.verified, true)
     const change = changes.latest(deviceId)
     assert.equal(change.kind, 'restore')
     assert.equal(change.result, 'ok')
     assert.equal(change.snapshotId, snapshots.latest(deviceId).id)
   } finally {
     await teardown()
+  }
+})
+
+test('回滚审批期间配置变化或用户停止时不下发，回读仍有差异时不记成功', async () => {
+  for (const [mode, expected] of [['changed', 'CONFIG_CHANGED'], ['cancel', 'ABORTED'], ['unchanged', 'VERIFY_FAILED']]) {
+    const controller = new AbortController()
+    const calls = []
+    const history = []
+    let current = 'sysname Initial'
+    const session = { view: 'system', async exec(cmd) {
+      calls.push(cmd)
+      return okCommand(cmd === 'display current-configuration' ? current : '')
+    } }
+    const res = await restoreSnapshot.handler({ deviceId: 'r1', reason: '核对结果' }, {
+      sessions: { get: () => session }, signal: controller.signal,
+      snapshots: { latest: () => ({ id: 's', complete: true }), read: () => 'sysname Target' },
+      changes: { add: (entry) => history.push(entry) },
+      requestGate: async () => {
+        if (mode === 'changed') current = 'sysname Other'
+        if (mode === 'cancel') controller.abort()
+        return true
+      }
+    })
+    assert.equal(res.error?.code, expected)
+    assert.equal(history.length, 1)
+    assert.equal(history[0].verified, false)
+    assert.equal(history[0].error.code, expected)
+    const writes = calls.filter((cmd) => cmd !== 'display current-configuration')
+    if (mode === 'unchanged') {
+      assert.ok(writes.length > 0)
+      assert.equal(res.data.appliedCommands, writes.length)
+    } else assert.deepEqual(writes, [])
   }
 })
 
@@ -547,6 +677,56 @@ test('restore_snapshot：用户拒绝闸门 → GATE_REJECTED 且记录 rejected
     assert.ok(!changes.latest(deviceId).verified)
   } finally {
     await teardown()
+  }
+})
+
+test('只有本次保存触发的首个确认能自动应答，二次确认、认证、静默及取消均不记成功', async () => {
+  const confirm = { ok: true, awaitingConfirm: true, confirmText: 'Continue? [Y/N]' }
+  const prompt = { ok: true, prompt: '<Huawei>', settled: 'prompt' }
+  for (const [first, next, expected, replies] of [
+    [confirm, confirm, 'INCOMPLETE', 1],
+    [{ ...confirm, confirmText: 'Password:' }, prompt, 'INCOMPLETE', 0],
+    [confirm, { ok: true, clean: 'Saving...', settled: 'quiet' }, 'UNSETTLED', 1],
+    [confirm, prompt, 'ABORTED', 0],
+    [{ ...confirm, stale: true }, prompt, 'INCOMPLETE', 0]
+  ]) {
+    const changes = []
+    const commands = []
+    const controller = new AbortController()
+    const session = {
+      awaitingConfirmText: first.stale ? '' : first.confirmText,
+      async exec(cmd) {
+        commands.push(cmd)
+        if (expected === 'ABORTED') controller.abort()
+        return cmd === 'save' ? first : next
+      }
+    }
+    const result = await saveConfiguration.handler({ deviceId: 'dev' }, {
+      sessions: { get: () => session }, snapshots: { latest: () => null },
+      changes: { add: (change) => changes.push(change) }, signal: controller.signal
+    })
+    assert.deepEqual(commands, replies ? ['save', 'y'] : ['save'])
+    assert.equal(result.error?.code, expected)
+    assert.equal(changes.length, 1)
+    assert.equal(changes[0].result, 'failed')
+    assert.equal(changes[0].error.code, expected)
+  }
+})
+
+test('设备上下文读取版本失败、停在提示或已中止时不追加接口命令', async () => {
+  for (const code of ['TIMEOUT', 'BUSY', 'ABORTED']) {
+    const commands = []
+    const controller = new AbortController()
+    const session = { async exec(cmd) {
+      commands.push(cmd)
+      if (code === 'ABORTED') controller.abort()
+      return { ok: code !== 'TIMEOUT', errorCode: 'TIMEOUT', awaitingConfirm: code === 'BUSY' }
+    } }
+    const result = await getDeviceContext.handler({ deviceId: 'dev' }, {
+      sessions: { get: () => session }, signal: controller.signal
+    })
+    assert.deepEqual(commands, ['display version'])
+    assert.equal(result.error?.code, code)
   }
 })
 

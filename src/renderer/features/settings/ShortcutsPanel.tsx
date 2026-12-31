@@ -86,9 +86,10 @@ export function ShortcutsPanel(): ReactNode {
         next[recordingId] = keys
       }
 
-      void updateSettings({ shortcuts: next })
       const targetItem = DEFAULT_SHORTCUTS.find((it) => it.id === recordingId)
-      flashNotice(`已将「${targetItem?.name ?? recordingId}」修改为 ${formatKeys(keys)}`, 2500)
+      void updateSettings({ shortcuts: next }).then((result) => {
+        flashNotice(result.ok ? `已将「${targetItem?.name ?? recordingId}」修改为 ${formatKeys(keys)}` : result.error, 2500)
+      })
       setRecordingId(null)
     }
 
@@ -117,16 +118,16 @@ export function ShortcutsPanel(): ReactNode {
   }, [query, customShortcuts])
 
   const handleResetAll = async (): Promise<void> => {
-    await updateSettings({ shortcuts: {} })
-    flashNotice('已全部恢复默认按键绑定', 2500)
+    const result = await updateSettings({ shortcuts: {} })
+    flashNotice(result.ok ? '已全部恢复默认按键绑定' : result.error, 2500)
   }
 
   const handleResetSingle = async (id: string): Promise<void> => {
     const next = { ...(settings.shortcuts ?? {}) }
     delete next[id]
-    await updateSettings({ shortcuts: next })
+    const result = await updateSettings({ shortcuts: next })
     const targetItem = DEFAULT_SHORTCUTS.find((it) => it.id === id)
-    flashNotice(`已恢复「${targetItem?.name ?? id}」为默认按键`, 2500)
+    flashNotice(result.ok ? `已恢复「${targetItem?.name ?? id}」为默认按键` : result.error, 2500)
   }
 
   return (

@@ -14,6 +14,7 @@
  *   接口标注挤在一起。
  */
 import type { TopologyLink } from './types'
+import { interfaceKey } from './interface-name'
 
 /** 无向端点对 key（设备对）：`Core1|Core2`。与主进程历史口径一致。 */
 export function linkPairKey(a: string, b: string): string {
@@ -32,7 +33,15 @@ export function lineKeyOfPorts(fromIf: string, toIf: string): string {
  * （见 `mergeLayers` / `store.ts#remove`）—— 所以不要在缺省时拿它做「按条」判定。
  */
 export function linkIdentity(l: Pick<TopologyLink, 'from' | 'to' | 'lineKey'>): string {
-  return `${linkPairKey(l.from, l.to)}|${l.lineKey ?? ''}`
+  let line = l.lineKey ?? ''
+  const ports = line.split('->')
+  if (ports.length === 2 && ports[0] && ports[1]) {
+    // 设备对排序时端口必须跟随所属设备，单独排序端口会吞掉交叉并联线。
+    const a = interfaceKey(ports[0])
+    const b = interfaceKey(ports[1])
+    line = l.from < l.to ? lineKeyOfPorts(a, b) : lineKeyOfPorts(b, a)
+  }
+  return `${linkPairKey(l.from, l.to)}|${line}`
 }
 
 /** eNSP 工程文件里的链路类型（`<line>` / `<interfacePair>` 的 lineName） */

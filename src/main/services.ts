@@ -4,17 +4,19 @@ import { randomUUID } from 'node:crypto'
 import type { BrowserWindow } from 'electron'
 import { Notification, app } from 'electron'
 import {
+  readBootstrapStorage,
   writeBootstrapStorage,
   migrateDirectory,
   type MigrateProgress
 } from './core/storage/bootstrap'
 import type { AgentEvent, GateDecision, McpServerStatus, SessionNode, Settings } from '@shared/types'
 import type { QuestionAnswers, TodoItem } from '@shared/interaction'
-import type { GoalArchivePayload } from '@shared/api'
+import type { ChangeUserDataResult, GoalArchivePayload } from '@shared/api'
 import { EVENT } from '@shared/channels'
 import { activeProfile, auxProfileOf } from '@shared/profiles'
 import { accumulateUsage, EMPTY_TURN_USAGE, type TurnUsage } from '@shared/turn-usage'
 import { createStores, storageDirs } from './services/stores'
+import { batchAgentEvents } from './services/agent-events'
 import { builtinTools, createAgentDeps } from './services/agent-wiring'
 import { GoalArchiveStore } from './goals/store'
 import type { TodoStore } from './core/todo/store'
@@ -34,7 +36,6 @@ import { JsonStore } from './core/store/store'
 import { SnapshotStore } from './core/store/snapshots'
 import { ChangeStore } from './core/store/changes'
 import { TopologyStore } from './core/topology/store'
-import { deriveTopology } from './core/topology/fromNeighbors'
 import type { Topology } from './core/topology/model'
 import { SessionTreeStore } from './core/session-tree/store'
 import { AttachmentStore } from './core/attachments/store'
@@ -57,6 +58,7 @@ import { getApiKey, hasApiKey, listKeyedProfileIds, removeApiKey } from './setti
 
 interface ActiveAgent {
   sessionId: string
+  rootId: string
   controller: AbortController
   runtime: AgentRuntime
 }
@@ -160,7 +162,7 @@ export class Services {
 
   private send(channel: string, payload: unknown): void {
     const win = this.getWindow()
-    if (win && !win.isDestroyed()) win.webContents.send(channel, payload)
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send(channel, payload)
   }
 
   getSettings(): Settings {
@@ -346,6 +348,7 @@ export class Services {
     opts?: {
       rootId?: string | null
       startNodeId?: string | null
+      reuseRoot?: boolean
       attachments?: Attachment[]
       /** v2.7：计划模式（只读探索 + 方案评审批准后才允许写操作） */
       planMode?: boolean
@@ -386,27 +389,31 @@ export class Services {
     const rootId = opts?.rootId ?? null
     // v2.7：本轮的会话根 ID（新建会话时由 createRoot 决定，见下）
     let runRootId = rootId
-    const startNode = opts?.startNodeId ? this.sessionTree.getById(opts.startNodeId) : undefined
+    const content = withAttachmentNote(text, attachments)
     let history: SessionNode[] = []
     let tail: SessionNode
-    if (rootId && startNode) {
-      history = this.sessionTree.pathTo(rootId, startNode.id)
-      tail = this.sessionTree.append(startNode.id, {
-        id: `n-${randomUUID()}`,
-        role: 'user',
-        content: withAttachmentNote(text, attachments)
-      })
-    } else if (rootId && this.sessionTree.getTree(rootId).length > 0) {
-      const tree = this.sessionTree.getTree(rootId)
-      const last = tree[tree.length - 1]!
-      history = this.sessionTree.pathTo(rootId, last.id)
-      tail = this.sessionTree.append(last.id, {
-        id: `n-${randomUUID()}`,
-        role: 'user',
-        content: withAttachmentNote(text, attachments)
-      })
+    if (rootId) {
+      if (this.isRootRunning(rootId)) throw new Error('该会话已有任务在运行')
+      history = this.sessionTree.pathTo(rootId, opts?.startNodeId ?? undefined)
+      const parent = history.at(-1)
+      if (!parent || history[0]?.id !== rootId || history[0].parentId !== null) {
+        throw new Error('无法定位会话或分支起点，请重新打开会话')
+      }
+      if (opts?.reuseRoot) {
+        if (parent.id !== rootId || opts.startNodeId || parent.content.split('\n\n📎', 1)[0]?.trim() !== content) {
+          throw new Error('首条指令已经变化，请重新打开会话')
+        }
+        tail = parent
+        history = []
+      } else {
+        tail = this.sessionTree.append(parent.id, {
+          id: `n-${randomUUID()}`,
+          role: 'user',
+          content
+        }, rootId)
+      }
     } else {
-      const root = this.sessionTree.createRoot(text.slice(0, 60))
+      const root = this.sessionTree.createRoot(text.slice(0, 60), content)
       tail = root
       // v2.7：新建会话时根节点 id 就是本轮的 rootId —— 任务清单按它分桶
       runRootId = root.id
@@ -415,6 +422,7 @@ export class Services {
     // 历史回放据此在「这轮的末尾」合成收尾卡。必须在运行前捕获：tail 会随
     // assistant / tool 节点落盘不断后移。
     const turnUserNodeId = tail.id
+    const modelLabel = activeProfile(this.store.getSettings().agent).label
 
     const controller = new AbortController()
     const { runtime, kind } = this.createRuntime(sessionId)
@@ -425,23 +433,23 @@ export class Services {
     // 三条路径走到这里 runRootId 必为 string（新建分支由 createRoot 赋值），
     // 守卫只为收窄类型 —— 真到不了这里。
     if (!runRootId) throw new Error('无法确定本轮会话根 ID')
-    this.send(EVENT.agentEvent, {
-      sessionId,
-      event: { type: 'session_bound', rootId: runRootId } satisfies AgentEvent,
-      runtime: kind
+    const events = batchAgentEvents((event) => {
+      this.send(EVENT.agentEvent, { sessionId, event, runtime: kind })
     })
+    events.push({ type: 'session_bound', rootId: runRootId, model: modelLabel })
 
     // 增量节点收集：assistant 文本按「工具调用边界」收束成节点，工具成对落节点
     let pendingAssistant: string | null = null
     const flushAssistant = (): void => {
-      if (pendingAssistant === null || !pendingAssistant.trim()) return
+      const text = pendingAssistant?.trimEnd()
+      pendingAssistant = null
+      if (!text) return
       const node = this.sessionTree.append(tail.id, {
         id: `n-${randomUUID()}`,
         role: 'assistant',
-        content: pendingAssistant.trimEnd()
-      })
+        content: text
+      }, runRootId)
       tail = node
-      pendingAssistant = null
     }
     const pendingTools = new Map<string, NonNullable<SessionNode['toolCall']>>()
     /** v2.5：已回来的工具结果（按 callId），等在它前面的调用落盘后才写树 */
@@ -516,7 +524,7 @@ export class Services {
             // 它必须落盘 —— `tool_end.data` 是当次事件，回放/演示模式拿不到。
             ...(r.cardMeta !== undefined ? { cardMeta: r.cardMeta } : {})
           }
-        })
+        }, runRootId)
         tail = node
         pendingTools.delete(callId)
         resolvedToolResults.delete(callId)
@@ -536,6 +544,9 @@ export class Services {
         case 'text':
           pendingAssistant = (pendingAssistant ?? '') + event.delta
           return
+        case 'discard_partial':
+          pendingAssistant = pendingAssistant?.slice(0, -event.chars) || null
+          return
         case 'thinking': {
           // v2.2：思考段落节点 —— 否则历史会话里「思考」行会整段消失。
           // 它只是界面可回溯的展示内容，不参与模型上下文注入（见 historyToMessages）。
@@ -544,7 +555,7 @@ export class Services {
             id: `n-${randomUUID()}`,
             role: 'thinking',
             content: event.text
-          })
+          }, runRootId)
           tail = node
           return
         }
@@ -580,11 +591,7 @@ export class Services {
           return
         case 'usage':
           // v2.16：与渲染层同一口径累加（promptTokens 是整段上下文，按轮相加即「累计用量」）
-          turnUsage = accumulateUsage(
-            turnUsage,
-            { promptTokens: event.promptTokens, outputTokens: event.outputTokens },
-            { measured: event.measured, contextWindow: event.contextWindow, ratio: event.ratio }
-          )
+          turnUsage = accumulateUsage(turnUsage, event, event)
           return
         case 'error':
           lastError = event.message
@@ -610,7 +617,7 @@ export class Services {
       //   ③ ipc/agent.ts 的 `.catch(emitAgentFailure)` 只发事件，不清理 `active`。
       // 上面到 try 之间的代码全是同步的（无 await），把它挪进 try 不会给
       // 「同一会话并发起两个任务」开窗口。
-      this.active.set(sessionId, { sessionId, controller, runtime })
+      this.active.set(sessionId, { sessionId, rootId: runRootId, controller, runtime })
       for await (const event of runtime.run({
         sessionId,
         text,
@@ -622,52 +629,35 @@ export class Services {
         ...(opts?.planMode ? { planMode: true } : {})
       })) {
         collect(event)
-        this.send(EVENT.agentEvent, {
-          sessionId,
-          event,
-          runtime: kind
-        } satisfies { sessionId: string; event: AgentEvent; runtime: 'react' | 'mock' })
+        // done 统一在收尾写盘后下发，避免界面提前允许下一轮、读取到不完整的历史。
+        if (event.type !== 'done') events.push(event)
       }
     } catch (e) {
-      flushAssistant()
-      this.send(EVENT.agentEvent, {
-        sessionId,
-        event: {
-          type: 'error',
-          message: e instanceof Error ? e.message : String(e),
-          recoverable: false
-        } satisfies AgentEvent,
-        runtime: kind
-      })
-      this.send(EVENT.agentEvent, {
-        sessionId,
-        event: { type: 'done', reason: 'failed', ms: Date.now() - taskStartedAt } satisfies AgentEvent,
-        runtime: kind
-      })
-      // v2.16：这条 done 没经过事件循环，补记收尾信息，让 finally 统一落盘
-      //（走 collect 而不是直接赋值：赋值会让 TS 把 doneReason 窄化成 'failed'）
-      collect({ type: 'done', reason: 'failed', ms: Date.now() - taskStartedAt } satisfies AgentEvent)
+      controller.abort()
+      lastError = e instanceof Error ? e.message : String(e)
+      events.push({ type: 'error', message: lastError, recoverable: false })
+      collect({ type: 'done', reason: 'failed', ms: Date.now() - taskStartedAt })
     } finally {
-      flushAssistant()
-      // v2.5：收尾时把还没落盘的已回结果补上（中途 abort 时，某一批可能只回了一部分）
-      // M6：finalize —— 队列里若还剩「永远不会回来」的调用（abort 后被
-      // `runGroupedBounded` 跳过），也必须落一个占位节点，否则历史里这次调用
-      // 凭空消失，且残留的条目会永远堵在队首（见 flushToolNodes 的注释）。
-      flushToolNodes(true)
-      // v2.16：把本轮收尾信息落进会话树（历史回放据此合成带用量/模型的收尾卡，
-      // 与实时流一致）。所有收尾路径都经这里；失败静默 —— 它是锦上添花。
-      if (doneReason) {
-        try {
-          this.sessionTree.recordTurnFinish(runRootId, turnUserNodeId, {
-            reason: doneReason,
-            ms: doneMs || Date.now() - taskStartedAt,
-            ...(turnUsage.rounds > 0 ? { usage: turnUsage } : {}),
-            model: activeProfile(this.store.getSettings().agent).label
-          })
-        } catch {
-          /* 收尾信息落盘失败不影响任务收尾 */
-        }
+      // 以下均为同步操作。先解除占用，磁盘或通知异常也不能把会话永久锁死。
+      this.active.delete(sessionId)
+      events.flush()
+      if (!doneReason) collect({ type: 'done', reason: 'failed', ms: Date.now() - taskStartedAt })
+      try {
+        flushAssistant()
+        // finalize：中止后没有 tool_end 的调用也以占位节点落盘。
+        flushToolNodes(true)
+        this.sessionTree.recordTurnFinish(runRootId, turnUserNodeId, {
+          reason: doneReason ?? 'failed',
+          ms: doneMs,
+          ...(turnUsage.rounds > 0 ? { usage: turnUsage } : {}),
+          model: modelLabel
+        }, tail.id)
+      } catch (e) {
+        lastError = `会话保存失败：${e instanceof Error ? e.message : String(e)}`
+        events.push({ type: 'error', message: lastError, recoverable: false })
+        collect({ type: 'done', reason: 'failed', ms: Date.now() - taskStartedAt })
       }
+      events.push({ type: 'done', reason: doneReason ?? 'failed', ms: doneMs })
       // v1.6：任务收尾通知。跑到这一步的路径有三条（正常结束 / 异常 / 用户中止），
       // 都要给一份回执 —— 否则去别的窗口等的人永远不知道「已经结束了」。
       if (this.store.getSettings().notify.onTaskEnd) {
@@ -681,7 +671,6 @@ export class Services {
       }
       // R3：任务结束时队列里还有输入，明确提示，不静默丢掉
       const remains = runtime.takePendingInput?.() ?? []
-      this.active.delete(sessionId)
       if (remains.length > 0) {
         this.send(EVENT.agentEvent, {
           sessionId,
@@ -712,6 +701,11 @@ export class Services {
 
   isAgentRunning(sessionId: string): boolean {
     return this.active.has(sessionId)
+  }
+
+  isRootRunning(rootId: string): boolean {
+    for (const agent of this.active.values()) if (agent.rootId === rootId) return true
+    return false
   }
 
   resolveGate(sessionId: string, gateId: string, decision: GateDecision): boolean {
@@ -750,9 +744,7 @@ export class Services {
 
   /** 对已连接设备实采 LLDP 邻居，重推拓扑并持久化（IPC topology:refresh 用） */
   async refreshTopology(): Promise<Topology> {
-    const t = await deriveTopology(probesFromSessions(this.sessions))
-    this.topology.set(t)
-    return t
+    return this.topology.refresh(probesFromSessions(this.sessions))
   }
 
   // ———————————————————————— 通知（v1.6） ————————————————————————
@@ -870,67 +862,64 @@ export class Services {
     return this.exportsDir
   }
 
+  private changingUserDataDir = false
+
+  /** 引导路径与设置副本必须一起成功，写入设置失败时恢复原来的启动路径。 */
+  private persistUserDataDir(userDataDir?: string): void {
+    const previous = readBootstrapStorage()
+    const storage = this.store.getSettings().storage
+    writeBootstrapStorage({ userDataDir })
+    try {
+      this.updateSettings({ storage: { ...storage, userDataDir: userDataDir ?? '' } })
+    } catch (error) {
+      writeBootstrapStorage(previous)
+      throw error
+    }
+  }
+
   /** 切换数据主目录并可选迁移现有数据 */
   async changeUserDataDir(
     targetDir: string,
     migrateData: boolean,
     onProgress?: MigrateProgressHandler
-  ): Promise<{
-    success: boolean
-    needsRestart: boolean
-    migratedFiles?: number
-    migratedBytes?: number
-    conflicts?: string[]
-    failedFiles?: string[]
-  }> {
-    // R18：`path.resolve('')` 返回 cwd，永远不为假 → 原来的 `if (!resolved)` 是死代码。
-    // 空串/非字符串/盘根/与当前相同，全部在这里带可读原因拒绝。
-    const resolved = validateUserDataTarget(targetDir, this.userDataDir)
-    if (!fs.existsSync(resolved)) {
-      fs.mkdirSync(resolved, { recursive: true })
-    }
-
-    let stats: { files: number; bytes: number; conflicts: string[]; failed: string[] } = {
-      files: 0,
-      bytes: 0,
-      conflicts: [],
-      failed: []
-    }
-    if (migrateData) {
-      // T4.4：异步分片迁移 + 进度回报（大目录不再冻住主进程）
-      stats = await migrateDirectory(this.userDataDir, resolved, {
-        ...(onProgress ? { onProgress } : {})
-      })
-    }
-
-    writeBootstrapStorage({ userDataDir: resolved })
-    this.updateSettings({
-      storage: {
-        ...this.store.getSettings().storage,
-        userDataDir: resolved
+  ): Promise<ChangeUserDataResult> {
+    if (this.changingUserDataDir) throw new Error('正在切换数据目录，请等待完成')
+    this.changingUserDataDir = true
+    try {
+      const target = validateUserDataTarget(targetDir, this.userDataDir)
+      await fs.promises.mkdir(target, { recursive: true })
+      // 路径可能通过 junction 指回原目录或磁盘根目录。
+      const resolved = validateUserDataTarget(
+        await fs.promises.realpath(target),
+        await fs.promises.realpath(this.userDataDir)
+      )
+      const stats = migrateData
+        ? await migrateDirectory(this.userDataDir, resolved, { onProgress })
+        : { files: 0, bytes: 0, conflicts: [], failed: [] }
+      const migrated = { migratedFiles: stats.files, migratedBytes: stats.bytes }
+      if (stats.conflicts.length || stats.failed.length) {
+        // 复制不完整时不改启动路径，保留目标中已复制的文件供核对。
+        return {
+          success: false,
+          needsRestart: false,
+          ...migrated,
+          conflicts: stats.conflicts,
+          failedFiles: stats.failed,
+          error: '部分数据未复制，仍在使用原目录'
+        }
       }
-    })
 
-    return {
-      success: true,
-      needsRestart: true,
-      migratedFiles: stats.files,
-      migratedBytes: stats.bytes,
-      // 决策 D4=B：冲突不覆盖，但必须把清单交回界面（含失败项），否则用户以为迁全了
-      ...(stats.conflicts.length ? { conflicts: stats.conflicts } : {}),
-      ...(stats.failed.length ? { failedFiles: stats.failed } : {})
+      this.persistUserDataDir(resolved)
+      return { success: true, needsRestart: true, ...migrated }
+    } finally {
+      this.changingUserDataDir = false
     }
   }
 
   /** 恢复默认数据主目录 */
   resetUserDataDir(): { success: boolean; needsRestart: boolean } {
-    writeBootstrapStorage({ userDataDir: undefined })
-    this.updateSettings({
-      storage: {
-        ...this.store.getSettings().storage,
-        userDataDir: ''
-      }
-    })
+    if (this.changingUserDataDir) throw new Error('正在切换数据目录，请等待完成')
+    this.persistUserDataDir()
     return {
       success: true,
       needsRestart: true
@@ -977,6 +966,7 @@ export class Services {
   }
 
   shutdown(): void {
+    this.sessionTree.flushIndex()
     for (const a of this.active.values()) a.controller.abort()
     this.active.clear()
     this.sessions.closeAll()

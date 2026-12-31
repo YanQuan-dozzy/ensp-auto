@@ -1,6 +1,7 @@
 import type { ToolResult, ViewKind } from '@shared/types'
 import { isReadOnlyCommand, isViewNavigationCommand } from '@shared/risk'
 import { viewLabel } from '../core/telnet/prompt'
+import { asEvidence, readEvidence } from '../core/verify/evidence'
 import {
   ensureSystemView,
   ensureUserView,
@@ -78,10 +79,6 @@ export const getDeviceContext: ToolSpec<{ deviceId: string }> = {
     }
 
     const version = await session.exec('display version', { ...(ctx.signal ? { signal: ctx.signal } : {}) })
-    const ifBrief = await session.exec('display ip interface brief', {
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
-
     if (!version.ok) {
       return failFromCommand(version, 'UNKNOWN', {
         ms: Date.now() - t0,
@@ -90,6 +87,14 @@ export const getDeviceContext: ToolSpec<{ deviceId: string }> = {
       })
     }
 
+    const meta = () => ({ ms: Date.now() - t0, deviceId: args.deviceId })
+    if (ctx.signal?.aborted) return fail('ABORTED', '任务已停止', meta())
+    if (version.awaitingConfirm) return fail('BUSY', '设备正在等待应答，请先核对终端提示', meta())
+    const ifBrief = await session.exec('display ip interface brief', {
+      ...(ctx.signal ? { signal: ctx.signal } : {})
+    })
+    if (ctx.signal?.aborted || ifBrief.errorCode === 'ABORTED') return fail('ABORTED', '任务已停止', meta())
+    if (ifBrief.awaitingConfirm) return fail('BUSY', '设备正在等待应答，请先核对终端提示', meta())
     const model = session.model ?? ''
     const vrpVersion = session.vrpVersion ?? ''
     const interfaces = ifBrief.ok ? parseInterfaces(ifBrief.clean) : []
@@ -104,6 +109,7 @@ export const getDeviceContext: ToolSpec<{ deviceId: string }> = {
         view: version.view,
         encoding: session.encoding,
         interfaceBriefOk: ifBrief.ok,
+        ...(!ifBrief.ok ? { interfaceBriefError: ifBrief.error ?? ifBrief.errorCode ?? '接口查询失败' } : {}),
         interfaces
       },
       { ms: Date.now() - t0, deviceId: args.deviceId, settled: version.settled }
@@ -490,7 +496,7 @@ export const saveConfigSnapshot: ToolSpec<{ deviceId: string; label?: string }> 
       return failFromCommand(r, 'FAILED', { ms: Date.now() - t0, deviceId: args.deviceId })
     }
     // D3：截断 / 解码有损的快照仍入库，但标注为不可作回滚基线
-    const complete = !r.truncated && !r.decodeIssues
+    const complete = asEvidence(r).ok
     const meta = ctx.snapshots.save(
       args.deviceId,
       r.clean,
@@ -615,10 +621,7 @@ export const diffWithSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string 
         deviceId: args.deviceId
       })
     }
-    const r = await session.exec('display current-configuration', {
-      timeoutMs: 30000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const r = await readEvidence(session, 'display current-configuration', 30000, ctx.signal)
     if (!r.ok) {
       return failFromCommand(r, 'FAILED', { ms: Date.now() - t0, deviceId: args.deviceId })
     }

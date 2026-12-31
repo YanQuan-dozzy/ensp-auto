@@ -1,6 +1,10 @@
 import { Type } from './registry'
+import { readEvidence } from '../core/verify/evidence'
+import { fitCardRows } from '../core/session-tree/card-data'
 import { fail, ok, type ToolContext, type ToolSpec } from './registry'
 import { isReadOnlyCommand } from '@shared/risk'
+import { interfaceKey } from '@shared/interface-name'
+import { maxParallelOf, runGroupedBounded } from '@shared/concurrency'
 import {
   isIpv4Address,
   isTolerablePingFailure,
@@ -11,6 +15,7 @@ import {
   parseInterfaceBrief,
   parseNatOutbound,
   parseNatServer,
+  parseNetwork,
   parseOspfPeers,
   parsePingOutput,
   parseRoutingTable,
@@ -51,7 +56,7 @@ export interface AcceptanceCheck {
   target?: string
   /** arp 目标 IP */
   ip?: string
-  /** interface 检查的接口名（精确或子串匹配，如 GE0/0/1） */
+  /** 接口长短名或唯一的完整槽位编号，如 GE0/0/1、0/0/1 */
   iface?: string
   /** eth_trunk 的聚合组号 */
   trunkId?: number
@@ -99,7 +104,8 @@ export function commandsForCheck(c: AcceptanceCheck): string[] {
     case 'nat':
       return ['display nat outbound', 'display nat server']
     case 'eth_trunk':
-      return [c.trunkId ? `display eth-trunk ${c.trunkId}` : 'display eth-trunk']
+      if (c.trunkId === undefined) return ['display eth-trunk']
+      return Number.isSafeInteger(c.trunkId) && c.trunkId >= 0 ? [`display eth-trunk ${c.trunkId}`] : []
     case 'config': {
       const needle = c.contains?.trim() ?? ''
       // N12：contains 会被拼进 `| include <词>`，含换行/分隔符一律不生成命令
@@ -111,7 +117,7 @@ export function commandsForCheck(c: AcceptanceCheck): string[] {
 }
 
 /** config 检查的过滤词里禁止出现的字符（会破坏 `| include <词>` 的单命令结构） */
-const INCLUDE_FILTER_FORBIDDEN_RE = /[\r\n|;&]/
+const INCLUDE_FILTER_FORBIDDEN_RE = /[\x00-\x1f\x7f|;&]/
 
 /**
  * N12：验收项的安全校验 —— 命令是**由参数拼出来**的，所以必须在执行前校验。
@@ -124,6 +130,20 @@ const INCLUDE_FILTER_FORBIDDEN_RE = /[\r\n|;&]/
  *    —— 将来新增「把参数拼进命令」的 kind 时，即使忘了第 1 条也不会漏。
  */
 export function checkInputError(c: AcceptanceCheck): string | null {
+  if (typeof c.deviceId !== 'string' || !c.deviceId.trim()) return '需要有效的设备 ID'
+  if (!['ping', 'interface', 'ospf', 'dhcp', 'route', 'arp', 'nat', 'eth_trunk', 'config'].includes(c.kind)) {
+    return '未知的验收类型'
+  }
+  for (const field of ['label', 'target', 'ip', 'iface', 'pool', 'contains'] as const) {
+    if (c[field] !== undefined && typeof c[field] !== 'string') return `${field} 必须是字符串`
+  }
+  if (c.kind === 'eth_trunk' && c.trunkId !== undefined && (!Number.isSafeInteger(c.trunkId) || c.trunkId < 0)) {
+    return '聚合组号必须是非负整数'
+  }
+  if (c.kind === 'route' && c.target?.trim() && !isIpv4Address(c.target) && !parseNetwork(c.target)) {
+    return '路由目标需要合法的 IPv4 地址或 CIDR 网段'
+  }
+  if (c.kind === 'arp' && c.ip?.trim() && !isIpv4Address(c.ip)) return 'ARP 目标需要合法的 IPv4 地址'
   if (c.kind === 'ping') {
     const t = (c.target ?? '').trim()
     if (t && !isIpv4Address(t)) return `ping 的 target 必须是合法 IPv4 地址：${t}`
@@ -202,10 +222,16 @@ export function evaluateCheck(c: AcceptanceCheck, outputs: string[]): CheckOutco
         return { ok: false, status: 'error', evidence: '', reason: 'interface 检查需要给出 iface（接口名）' }
       }
       const rows = parseInterfaceBrief(out(0))
-      const lower = want.toLowerCase()
-      const row =
-        rows.find((r) => r.name.toLowerCase() === lower) ??
-        rows.find((r) => r.name.toLowerCase().includes(lower))
+      const key = interfaceKey(want)
+      const numeric = /^\d+(?:\/\d+)+(?:\.\d+)?$/.test(key)
+      const matches = rows.filter((r) => {
+        const port = interfaceKey(r.name)
+        return port === key || (numeric && port.replace(/^[A-Z-]+/, '') === key)
+      })
+      if (matches.length > 1) {
+        return { ok: false, status: 'error', evidence: clip(matches.map((m) => m.name).join(', ')), reason: '接口不唯一，请指定完整名称' }
+      }
+      const row = matches[0]
       if (!row) {
         return {
           ok: false,
@@ -235,7 +261,7 @@ export function evaluateCheck(c: AcceptanceCheck, outputs: string[]): CheckOutco
       }
       const want = c.target?.trim()
       const scope = want
-        ? peers.filter((p) => p.neighborId === want || p.interface.toLowerCase() === want.toLowerCase())
+        ? peers.filter((p) => p.neighborId === want || interfaceKey(p.interface) === interfaceKey(want))
         : peers
       const listed = peers.map((p) => `${p.neighborId}@${p.interface} ${p.state}`).join(', ')
       if (scope.length === 0) {
@@ -297,7 +323,7 @@ export function evaluateCheck(c: AcceptanceCheck, outputs: string[]): CheckOutco
         if (pb !== pa) return pb - pa
         return (a.preference ?? 0) - (b.preference ?? 0)
       })[0]
-      const ok = !!best && best.protocol !== 'UNR'
+      const ok = !!best && best.protocol.toUpperCase() !== 'UNR'
       return {
         ok,
         status: ok ? 'pass' : 'fail',
@@ -333,7 +359,7 @@ export function evaluateCheck(c: AcceptanceCheck, outputs: string[]): CheckOutco
     }
 
     case 'eth_trunk': {
-      const info = parseEthTrunk(out(0))
+      const info = parseEthTrunk(out(0), c.trunkId)
       if (!info) {
         return {
           ok: false,
@@ -357,12 +383,15 @@ export function evaluateCheck(c: AcceptanceCheck, outputs: string[]): CheckOutco
       if (!needle) {
         return { ok: false, status: 'error', evidence: '', reason: 'config 检查需要给出 contains（配置子串）' }
       }
-      const text = out(0)
-      const ok = text.trim().length > 0
+      // include 可能按正则过滤，也可能只返回提示信息。以真实命中目标子串的行作为证据。
+      const hit = out(0).split(/\r?\n/).find((line) =>
+        !/^\s*(?:Info|Warning|Error)\s*[:：]/i.test(line) && line.includes(needle)
+      )
+      const ok = hit !== undefined
       return {
         ok,
         status: ok ? 'pass' : 'fail',
-        evidence: ok ? clip(text) : '',
+        evidence: hit ? clip(hit.trim()) : '',
         ...(ok ? {} : { reason: `配置中未找到包含「${needle}」的行` })
       }
     }
@@ -378,7 +407,9 @@ interface CheckItemResult extends CheckOutcome {
 }
 
 /** 执行单个验收项：取连接 → 跑只读命令 → 判定。命令失败记为 error，绝不谎报 fail */
-async function runCheck(c: AcceptanceCheck, ctx: ToolContext): Promise<CheckItemResult> {
+type EvidenceCache = Map<string, Awaited<ReturnType<typeof readEvidence>>>
+
+async function runCheck(c: AcceptanceCheck, ctx: ToolContext, bySession: WeakMap<object, EvidenceCache>): Promise<CheckItemResult> {
   const base = { label: c.label?.trim() || describeCheck(c), kind: c.kind, deviceId: c.deviceId }
   const cmds = commandsForCheck(c)
   if (cmds.length === 0) {
@@ -388,12 +419,21 @@ async function runCheck(c: AcceptanceCheck, ctx: ToolContext): Promise<CheckItem
   if (!session) {
     return { ...base, ok: false, status: 'error', evidence: '', reason: `设备未连接：${c.deviceId}` }
   }
+  const cache: EvidenceCache = bySession.get(session) ?? new Map()
+  bySession.set(session, cache)
   const outputs: string[] = []
   for (const cmd of cmds) {
-    const r = await session.exec(cmd, {
-      timeoutMs: 15000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    if (ctx.signal?.aborted) return { ...base, ok: false, status: 'error', evidence: '', reason: '任务已停止' }
+    let r = cache.get(cmd)
+    if (!r) {
+      try {
+        r = await readEvidence(session, cmd, 15000, ctx.signal)
+      } catch (error) {
+        return { ...base, ok: false, status: 'error', evidence: '', reason: error instanceof Error ? error.message : String(error) }
+      }
+      // 仅在同一台设备的本次验收中复用完整表格。ping 及带单项过滤条件的配置检查独立执行。
+      if (r.ok && c.kind !== 'ping' && c.kind !== 'config' && c.kind !== 'eth_trunk') cache.set(cmd, r)
+    }
     // ping 不可达时命令可能整体不算 ok，但回显里有统计行 —— 与 verify_ping 共用同一份判据（N26）
     const tolerable = c.kind === 'ping' && isTolerablePingFailure(r)
     if (!r.ok && !tolerable) {
@@ -440,7 +480,7 @@ export const checkExperiment: ToolSpec<{ checks: AcceptanceCheck[] }> = {
               Type.String({ description: 'ping 目标 IP / route 目标网段或裸 IP / ospf 邻居 Router ID 或接口名' })
             ),
             ip: Type.Optional(Type.String({ description: 'arp 检查的目标 IP' })),
-            iface: Type.Optional(Type.String({ description: 'interface 检查的接口名（精确或子串，如 GE0/0/1）' })),
+            iface: Type.Optional(Type.String({ description: '接口长短名或唯一的完整槽位编号，如 GE0/0/1' })),
             trunkId: Type.Optional(Type.Integer({ description: 'eth_trunk 的聚合组号' })),
             pool: Type.Optional(Type.String({ description: 'dhcp 检查指定的地址池名' })),
             contains: Type.Optional(Type.String({ description: 'config 检查要求出现的配置子串' }))
@@ -477,21 +517,22 @@ export const checkExperiment: ToolSpec<{ checks: AcceptanceCheck[] }> = {
       | undefined
     if (!result.ok || !d) return undefined
     const items = d.items ?? []
-    return {
+    const rows = items.slice(0, CHECK_CARD_LIMIT).map((i) => ({
+      label: i.label,
+      kind: i.kind,
+      deviceId: i.deviceId,
+      status: i.status,
+      ...(i.reason ? { reason: i.reason } : {})
+    }))
+    return fitCardRows(rows, (kept) => ({
       total: d.total ?? items.length,
       passed: d.passed ?? 0,
       failed: d.failed ?? 0,
       errors: d.errors ?? 0,
       allPassed: d.allPassed === true,
-      items: items.slice(0, CHECK_CARD_LIMIT).map((i) => ({
-        label: i.label,
-        kind: i.kind,
-        deviceId: i.deviceId,
-        status: i.status,
-        ...(i.reason ? { reason: i.reason } : {})
-      })),
+      items: kept,
       itemsTotal: items.length
-    }
+    }))
   },
   handler: async (args, ctx) => {
     const t0 = Date.now()
@@ -515,8 +556,13 @@ export const checkExperiment: ToolSpec<{ checks: AcceptanceCheck[] }> = {
       }
     }
 
-    const items: CheckItemResult[] = []
-    for (const c of checks) items.push(await runCheck(c, ctx))
+    // 按设备限制并发，设备内保持串行。不同设备的完成时间不影响报告顺序。
+    const bySession = new WeakMap<object, EvidenceCache>()
+    const results = await runGroupedBounded(
+      checks, (c) => c.deviceId, maxParallelOf(ctx.settings), (c) => runCheck(c, ctx, bySession), ctx.signal
+    )
+    if (ctx.signal?.aborted) return fail('ABORTED', '验收已停止', { ms: Date.now() - t0 })
+    const items = results.filter((r): r is CheckItemResult => !!r)
 
     const passed = items.filter((i) => i.status === 'pass').length
     const failed = items.filter((i) => i.status === 'fail').length

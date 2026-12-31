@@ -54,6 +54,7 @@ export {
 } from '../../src/main/core/telnet/patterns'
 // 终端字节 → 文本的流式解码器（渲染层终端用它，见 shared/terminal-decode.ts 的说明）
 export { createStreamDecoder, type StreamDecoder } from '../../src/shared/terminal-decode'
+export { createTerminalWriter } from '../../src/renderer/features/terminal/terminalWriter'
 
 export { parseInterfaces, diffLines } from '../../src/main/tools/command'
 export { saveTopoFile, importTopologyFile } from '../../src/main/tools/topology'
@@ -123,7 +124,8 @@ export {
   loneViewNavCommand
 } from '../../src/main/tools/config'
 // D2（2026-09-23）：[Y/N] 应答通道（含 NO_PENDING_PROMPT 不变量）
-export { answerDevicePrompt, changeView, runShowCommand, saveConfigSnapshot } from '../../src/main/tools/command'
+export { answerDevicePrompt, changeView, getDeviceContext, runShowCommand, saveConfigSnapshot } from '../../src/main/tools/command'
+export { verifyConnectivity, verifyDhcp, verifyNat, verifyPing, verifyRoute } from '../../src/main/tools/verify'
 // v2.24：视图导航（ensureSystemView 同时被 apply_config 与 change_view 复用）
 export {
   ensureSystemView,
@@ -219,7 +221,7 @@ export {
   renderComparisonMarkdown,
   branchLabelOf
 } from '../../src/main/core/session-tree/compare'
-export { writeCompareReport } from '../../src/main/tools/sessions'
+export { writeCompareReport, collectSessionReport } from '../../src/main/tools/sessions'
 // v2.20：设备配置命令报告（纯函数正文 + 与 IPC 共用的写盘 helper）
 export { buildChangeReport, parseAddressPools, parseInterfaceIps, prefixOfMask } from '../../src/main/core/store/change-report'
 export { collectChangeReport, deviceLabelsOf } from '../../src/main/tools/changes'
@@ -545,6 +547,8 @@ export {
 } from '../../src/shared/naming'
 export {
   MCP_IMPORT_EXAMPLE,
+  formatMcpArgs,
+  parseMcpArgs,
   relaxJson,
   parseMcpServersJson
 } from '../../src/shared/mcp-import'

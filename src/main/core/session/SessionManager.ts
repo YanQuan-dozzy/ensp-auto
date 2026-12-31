@@ -116,9 +116,7 @@ export const DEVICE_LOCK_TTL_MS = 10 * 60 * 1000
 export class SessionManager {
   private sessions = new Map<DeviceId, DeviceSession>()
   private known = new Map<DeviceId, Device>()
-  private connecting = new Set<DeviceId>()
-  /** 用户主动断开的设备，扫描时不应自动重连 */
-  private ignored = new Set<DeviceId>()
+  private readonly connecting = new Map<DeviceId, AbortController>()
   /**
    * 设备级任务锁（D6，2026-09-23）。
    *
@@ -132,7 +130,7 @@ export class SessionManager {
    * （施工时实测踩过：加 depth 后第二个并发事务照样进来）。真正的嵌套调用
    * （execute_task → apply_config）是顺序复用而非并发嵌套，无需重入。
    */
-  private deviceLocks = new Map<DeviceId, { owner: string; acquiredAt: number }>()
+  private deviceLocks = new Map<DeviceId, { owner: string; acquiredAt: number; token?: symbol }>()
 
   constructor(
     private readonly store: JsonStore,
@@ -215,87 +213,95 @@ export class SessionManager {
     return ports.map((p) => this.known.get(deviceIdOf(p))!)
   }
 
-  async connect(port: number, name?: string): Promise<Device> {
-    const id = deviceIdOf(port)
-    const existing = this.sessions.get(id)
-    if (existing && !existing.isClosed) return existing.toDevice()
+  connect(port: number, name?: string, signal?: AbortSignal): Promise<Device> {
+    return this.establish(this.telnetTarget(port), name, signal, (alias, cancel) =>
+      DeviceSession.open(port, alias, this.clientOptions(), this.sessionDeps(), cancel)
+    )
+  }
+
+  connectSsh(
+    target: SshTarget & { name?: string; credentialId?: string; timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<Device> {
+    const deviceTarget: DeviceTarget = { transport: 'ssh', host: target.host, port: target.port }
+    return this.establish(deviceTarget, target.name, target.signal, async (alias, signal) => {
+      const ch = await openChannel(deviceTarget, {
+        timeoutMs: target.timeoutMs ?? 20000,
+        ssh: target,
+        signal
+      })
+      return DeviceSession.fromChannel(
+        ch, deviceTarget, alias, this.clientOptions(), this.sessionDeps(), target.credentialId, signal
+      )
+    })
+  }
+
+  /** 同一设备的连接、握手和登记共用一次取消信号。失效的请求不能覆盖重连后的会话。 */
+  private async establish(
+    target: DeviceTarget,
+    name: string | undefined,
+    caller: AbortSignal | undefined,
+    open: (alias: string, signal: AbortSignal) => ReturnType<typeof DeviceSession.open>
+  ): Promise<Device> {
+    if (caller?.aborted) throw new Error('已取消设备连接')
+    const base = this.baseDeviceForTarget(target)
+    const id = base.id
+    const existing = this.get(id)
+    if (existing) return existing.toDevice()
     if (this.connecting.has(id)) throw new Error('该设备正在连接中')
 
-    this.connecting.add(id)
+    const attempt = new AbortController()
+    const signal = caller ? AbortSignal.any([caller, attempt.signal]) : attempt.signal
+    this.connecting.set(id, attempt)
     try {
-      const alias =
-        name ?? this.store.getAlias(id) ?? this.baseDeviceForTarget(this.telnetTarget(port)).name
-      const { session, info } = await DeviceSession.open(port, alias, this.clientOptions(), this.sessionDeps())
-      this.sessions.set(id, session)
-      this.known.set(id, session.toDevice())
-      this.ignored.delete(id)
-      this.store.rememberPort(port)
-      if (!this.store.getAlias(id) && info.prompt.host && info.prompt.host !== id) {
-        // 用设备宿主名作为初始别名，比端口号可读得多
-        this.store.setAlias(id, info.prompt.host)
-        session.name = info.prompt.host
+      const { session, info } = await open(name?.trim() || base.name, signal)
+      if (signal.aborted || this.connecting.get(id) !== attempt || session.isClosed) {
+        session.close()
+        throw new Error(signal.aborted ? '已取消设备连接' : '连接已关闭')
       }
-      this.hooks.onStateChanged(session.toDevice())
-      return session.toDevice()
+      // 连接期间用户可能改名。保存最近端口或默认别名失败不应让已建立的连接被报告为失败。
+      const saved = this.store.getAlias(id)
+      const host = info.prompt.host
+      const suggested = name?.trim() && name.trim() !== String(target.port) ? name.trim() : host
+      if (saved) session.name = saved
+      else if (suggested && suggested !== id) session.name = suggested
+      try {
+        if (target.transport === 'telnet') this.store.rememberPort(target.port)
+        if (!saved && suggested && suggested !== id) this.store.setAlias(id, suggested)
+      } catch (e) {
+        console.warn(`[session] ${id} 已连接，但最近端口或别名未保存`, e)
+      }
+      const device = session.toDevice()
+      this.sessions.set(id, session)
+      this.known.set(id, device)
+      this.hooks.onStateChanged(device)
+      return device
     } finally {
-      this.connecting.delete(id)
+      if (this.connecting.get(id) === attempt) this.connecting.delete(id)
     }
   }
 
-  /**
-   * 建立 SSH 会话。host/port 由用户显式指定（可任意主机），认证载荷走 ssh2。
-   * 幂等：同 host:port 已连则不重复建。
-   */
-  async connectSsh(
-    target: SshTarget & { name?: string; credentialId?: string; timeoutMs?: number }
-  ): Promise<Device> {
-    const deviceTarget: DeviceTarget = { transport: 'ssh', host: target.host, port: target.port }
-    const id = deviceIdForSsh(target.host, target.port)
-    const existing = this.sessions.get(id)
-    if (existing && !existing.isClosed) return existing.toDevice()
-    if (this.connecting.has(id)) throw new Error('该设备正在连接中')
-
-    this.connecting.add(id)
-    try {
-      const alias =
-        target.name ?? this.store.getAlias(id) ?? this.baseDeviceForTarget(deviceTarget).name
-      const ch = await openChannel(deviceTarget, {
-        timeoutMs: target.timeoutMs ?? 20000,
-        ssh: { host: target.host, port: target.port, username: target.username, auth: target.auth }
-      })
-      const { session, info } = await DeviceSession.fromChannel(
-        ch,
-        deviceTarget,
-        alias,
-        this.clientOptions(),
-        this.sessionDeps(),
-        target.credentialId
-      )
-      this.sessions.set(id, session)
-      this.known.set(id, session.toDevice())
-      this.ignored.delete(id)
-      if (!this.store.getAlias(id) && info.prompt.host && info.prompt.host !== id) {
-        this.store.setAlias(id, info.prompt.host)
-        session.name = info.prompt.host
-      }
-      this.hooks.onStateChanged(session.toDevice())
-      return session.toDevice()
-    } finally {
-      this.connecting.delete(id)
-    }
+  private cancelConnection(deviceId: DeviceId): void {
+    const attempt = this.connecting.get(deviceId)
+    this.connecting.delete(deviceId)
+    attempt?.abort()
   }
 
   /** 连接后异步补一次型号探测，不阻塞连接返回 */
-  async probeDevice(deviceId: DeviceId): Promise<Device | undefined> {
+  async probeDevice(deviceId: DeviceId, signal?: AbortSignal): Promise<Device | undefined> {
     const session = this.sessions.get(deviceId)
     if (!session) return undefined
-    const info = await session.probeVersion()
+    const info = await session.probeVersion(signal)
+    if (this.get(deviceId) !== session || signal?.aborted) return undefined
     if (info.model) {
       const current = this.store.getAlias(deviceId)
       // 别名还是端口号/宿主名时，用型号替换为更直观的默认名
       if (!current || /^\d+$/.test(current) || current === 'Huawei') {
-        this.store.setAlias(deviceId, `${info.model}-${session.port}`)
         session.name = `${info.model}-${session.port}`
+        try {
+          this.store.setAlias(deviceId, session.name)
+        } catch (e) {
+          console.warn(`[session] ${deviceId} 型号别名未保存`, e)
+        }
       }
       this.hooks.onStateChanged(session.toDevice())
     }
@@ -303,9 +309,9 @@ export class SessionManager {
   }
 
   disconnect(deviceId: DeviceId): void {
+    this.cancelConnection(deviceId)
     const session = this.sessions.get(deviceId)
     if (session) {
-      this.ignored.add(deviceId)
       session.close()
       this.sessions.delete(deviceId)
     }
@@ -340,9 +346,9 @@ export class SessionManager {
    * 下次扫描仍可能重新发现该端口（删除 ≠ 永久屏蔽）。
    */
   forget(deviceId: DeviceId): void {
+    this.cancelConnection(deviceId)
     const session = this.sessions.get(deviceId)
     if (session) {
-      this.ignored.add(deviceId)
       session.close()
       this.sessions.delete(deviceId)
     }
@@ -382,8 +388,8 @@ export class SessionManager {
    *
    * `encoding` 随快照一起回传：终端要把这些原始字节解成文本，而字节本身不带编码信息。
    */
-  terminalBuffer(deviceId: DeviceId): { segments: TerminalBufferSegment[]; encoding: Encoding } {
-    return this.get(deviceId)?.terminalBuffer() ?? { segments: [], encoding: 'utf8' }
+  terminalBuffer(deviceId: DeviceId): { segments: TerminalBufferSegment[]; encoding: Encoding; seq: number } {
+    return this.get(deviceId)?.terminalBuffer() ?? { segments: [], encoding: 'utf8', seq: 0 }
   }
 
   /**
@@ -412,6 +418,7 @@ export class SessionManager {
   }
 
   closeAll(): void {
+    for (const id of this.connecting.keys()) this.cancelConnection(id)
     for (const s of this.sessions.values()) s.close()
     this.sessions.clear()
     this.deviceLocks.clear()
@@ -423,7 +430,7 @@ export class SessionManager {
    * 抢占设备任务锁。已被持有（含被同一 owner 名）返回 false；持有超过
    * DEVICE_LOCK_TTL_MS 视为异常泄漏，强制释放并告警。
    */
-  tryAcquireDevice(deviceId: DeviceId, owner: string): boolean {
+  tryAcquireDevice(deviceId: DeviceId, owner: string, token?: symbol): boolean {
     const cur = this.deviceLocks.get(deviceId)
     if (cur) {
       const heldMs = Date.now() - cur.acquiredAt
@@ -433,14 +440,14 @@ export class SessionManager {
       )
       this.deviceLocks.delete(deviceId)
     }
-    this.deviceLocks.set(deviceId, { owner, acquiredAt: Date.now() })
+    this.deviceLocks.set(deviceId, { owner, acquiredAt: Date.now(), token })
     return true
   }
 
   /** 释放自己持有的锁；不是持有者则忽略（避免误放别人的锁） */
-  releaseDevice(deviceId: DeviceId, owner: string): void {
+  releaseDevice(deviceId: DeviceId, owner: string, token?: symbol): void {
     const cur = this.deviceLocks.get(deviceId)
-    if (cur && cur.owner === owner) this.deviceLocks.delete(deviceId)
+    if (cur && cur.owner === owner && cur.token === token) this.deviceLocks.delete(deviceId)
   }
 
   /** 当前持有者信息（无锁返回 undefined），供 DEVICE_BUSY 文案与测试使用 */

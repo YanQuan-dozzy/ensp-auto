@@ -79,7 +79,7 @@ test('空闲时逐字符直写，回车只补一个回车（不得把整行重�
     }
     assert.equal(sentSince(chan, base), 'disp')
 
-    client.writeInteractive('\r')
+    assert.equal(client.writeInteractive('\r').queued, false, '空闲时回车直接提交，界面不显示排队提示')
     await sleep(10)
     // 旧实现这里是 'disp' + 'disp\r\n'（命令被发两遍）
     assert.equal(sentSince(chan, base), 'disp\r\n', '已直写的整行不得再次下发')
@@ -99,6 +99,64 @@ test('空闲回车也会走一次队列判定（writeCommand 写出回车，设�
   } finally {
     client.close()
   }
+})
+
+test('粘贴未以回车结束时，末行保留为可编辑输入，不提前执行', async () => {
+  const { client, chan } = await connectFake()
+  try {
+    const base = chan.writtenBufs.length
+    client.writeInteractive('display clock\r\nsysna')
+    assert.equal(client.queue.length, 0)
+    client.writeInteractive('me Demo')
+    assert.equal(sentSince(chan, base), 'display clock\r\n')
+    chan.emit('12:00\r\n<Huawei>')
+    await sleep(10)
+    assert.equal(sentSince(chan, base), 'display clock\r\nsysname Demo')
+    assert.equal((await client.exec('display clock')).errorCode, 'BUSY')
+    client.writeInteractive('\r')
+    assert.equal(sentSince(chan, base), 'display clock\r\nsysname Demo\r\n')
+  } finally { client.close() }
+})
+
+test('已有直写行后粘贴先回车的多行文本，不能将第二行拼接到第一行', async () => {
+  const { client, chan } = await connectFake()
+  try {
+    const base = chan.writtenBufs.length
+    client.writeInteractive('display clock')
+    client.writeInteractive('\r\ndisplay version\r\n')
+    assert.equal(sentSince(chan, base), 'display clock\r\n')
+    assert.deepEqual(client.queue.map(i => i.command), ['display version'])
+  } finally { client.close() }
+})
+
+test('长粘贴超过队列剩余容量时整批拒绝，原来的输入与挂起状态不变', async () => {
+  const { client, chan } = await connectFake()
+  try {
+    const base = chan.writtenBufs.length
+    client.confirmPaused = true
+    client.writeInteractive('n')
+    const rejected = client.writeInteractive('\r' + 'display clock\r'.repeat(100))
+    assert.equal(rejected.accepted, false)
+    assert.match(rejected.error, /队列/)
+    assert.equal(client.queueLength, 0)
+    assert.equal(client.isAwaitingConfirm, true)
+    assert.equal(sentSince(chan, base), '')
+    client.writeInteractive('\r')
+    assert.equal(sentSince(chan, base), 'n\r\n')
+  } finally { client.close() }
+})
+
+test('密码提示期间不要求渲染层本地回显，忙碌期退格按字符删除', async () => {
+  const { client, chan } = await connectFake()
+  try {
+    client.confirmPaused = true
+    client.confirmPromptText = 'Password:'
+    const base = chan.writtenBufs.length
+    assert.equal(client.writeInteractive('ab').suppressEcho, true)
+    client.writeInteractive('\x7f')
+    client.writeInteractive('c\r')
+    assert.equal(sentSince(chan, base), 'ac\r\n')
+  } finally { client.close() }
 })
 
 test('空闲粘贴多行：逐行入队且顺序保持（不得整段直写）', async () => {
@@ -193,22 +251,22 @@ test('占用期空行回车放回缓冲，占用结束后补发', async () => {
   }
 })
 
-test('设备行缓冲已有直写内容时：回车只补回车，占用期补打的后半段拼成一整行', async () => {
+test('设备行缓冲已有直写内容时拒绝代理插入，手动补完只发送一次，回车后恢复调度', async () => {
   const { client, chan } = await connectFake()
   try {
-    client.writeInteractive('disp') // 空闲直写：设备行缓冲里已有 'disp'
-    const p = client.exec('display clock') // 代理开始占用
-    p.catch(() => {})
-    client.writeInteractive('lay ip int') // 占用期缓冲后半段
     const base = chan.writtenBufs.length
-
+    client.writeInteractive('disp')
+    const busy = await client.exec('display clock')
+    assert.equal(busy.errorCode, 'BUSY')
+    assert.equal(sentSince(chan, base), 'disp')
+    client.writeInteractive('lay ip int')
     client.writeInteractive('\r')
-    assert.equal(sentSince(chan, base), '', '不得立即下发')
-    assert.equal(
-      client.queue[0]?.command,
-      'lay ip int',
-      '只入队后半段，设备会把它接在行缓冲后面拼成完整一行'
-    )
+    assert.equal(sentSince(chan, base), 'display ip int\r\n')
+    chan.emit('done\r\n<Huawei>')
+    const next = client.exec('display clock')
+    assert.equal(sentSince(chan, base), 'display ip int\r\ndisplay clock\r\n')
+    chan.emit('12:00:00\r\n<Huawei>')
+    assert.equal((await next).ok, true)
   } finally {
     client.close()
   }

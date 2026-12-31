@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useMemo, useRef, useState, type ReactNode } from 'react'
 import { useApp } from '@/stores/app'
 import {
   DismissibleBanner,
@@ -43,7 +43,7 @@ const NEW_SKILL_TEMPLATE = `# 技能说明
 
 /** 与主进程剥离 frontmatter 保持一致的本地小实现（渲染层不引入 main 代码） */
 function stripFrontmatter(raw: string): string {
-  const m = /^---\r?\n[\s\S]*?\r?\n---\r?\n?([\s\S]*)$/.exec(raw.replace(/^\uFEFF/, ''))
+  const m = /^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/.exec(raw.replace(/^\uFEFF/, ''))
   return m ? (m[1] ?? '').trim() : raw.trim()
 }
 
@@ -64,7 +64,6 @@ function parseScopeInput(text: string): string[] {
 
 export function SkillsPanel(): ReactNode {
   const skills = useApp((s) => s.skills)
-  const loadSkills = useApp((s) => s.loadSkills)
   const saveSkill = useApp((s) => s.saveSkill)
   const removeSkill = useApp((s) => s.removeSkill)
   const toggleSkill = useApp((s) => s.toggleSkill)
@@ -82,21 +81,22 @@ export function SkillsPanel(): ReactNode {
 
   const enabledCount = useMemo(() => skills.filter((s) => s.enabled).length, [skills])
 
-  useEffect(() => {
-    setNotice(null)
-  }, [selectedId])
+  // 快速切换、新建或删除时，迟到的旧请求不能覆盖当前编辑器。
+  const revision = useRef(0)
 
   const flash = (tone: Notice['tone'], text: string): void => {
     setNotice({ tone, text })
   }
 
   const openSkill = async (id: string): Promise<void> => {
+    const current = ++revision.current
     setLoading(true)
+    setNotice(null)
     try {
       const skill = await window.api.skill.get(id)
+      if (current !== revision.current) return
       if (!skill) {
         flash('error', '技能不存在或已被删除')
-        setSelectedId(null)
         return
       }
       setSelectedId(id)
@@ -105,13 +105,16 @@ export function SkillsPanel(): ReactNode {
       setBody(stripFrontmatter(skill.content))
       setScope(skill.scope.join('\n'))
     } catch (e) {
-      flash('error', e instanceof Error ? e.message : String(e))
+      if (current === revision.current) flash('error', e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (current === revision.current) setLoading(false)
     }
   }
 
   const createNew = (): void => {
+    revision.current++
+    setNotice(null)
+    setLoading(false)
     setSelectedId(null)
     setName('')
     setDescription('')
@@ -124,6 +127,7 @@ export function SkillsPanel(): ReactNode {
       flash('error', '技能内容不能为空')
       return
     }
+    const current = ++revision.current
     setLoading(true)
     try {
       const r = await saveSkill({
@@ -133,56 +137,54 @@ export function SkillsPanel(): ReactNode {
         content: body,
         scope: parseScopeInput(scope)
       })
+      if (current !== revision.current) return
       flash('ok', selectedId ? '已保存' : '已创建')
       if (r) setSelectedId(r.id)
     } catch (e) {
-      flash('error', e instanceof Error ? e.message : String(e))
+      if (current === revision.current) flash('error', e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (current === revision.current) setLoading(false)
     }
   }
 
   const onToggle = (id: string, enabled: boolean): void => {
     void toggleSkill(id, enabled)
-      .then(() => loadSkills())
       .catch((e: unknown) => flash('error', e instanceof Error ? e.message : String(e)))
   }
 
   const onRemove = async (id: string, skillName: string): Promise<void> => {
     if (!window.confirm(`删除技能「${skillName}」？此操作不可撤销。`)) return
-    const ok = await removeSkill(id)
-    if (ok && selectedId === id) {
-      setSelectedId(null)
-      setName('')
-      setDescription('')
-      setBody('')
-      setScope('')
+    const current = ++revision.current
+    setLoading(true)
+    try {
+      const ok = await removeSkill(id)
+      if (current !== revision.current) return
+      if (ok && selectedId === id) {
+        setSelectedId(null)
+        setName('')
+        setDescription('')
+        setBody('')
+        setScope('')
+      }
+      flash(ok ? 'ok' : 'error', ok ? '已删除' : '删除失败')
+    } catch (e) {
+      if (current === revision.current) flash('error', e instanceof Error ? e.message : String(e))
+    } finally {
+      if (current === revision.current) setLoading(false)
     }
-    flash(ok ? 'ok' : 'error', ok ? '已删除' : '删除失败')
   }
 
-  const onImportFiles = async (): Promise<void> => {
-    const r = await importSkillFiles()
-    if (!r) return
-    await loadSkills()
-    flash(
-      r.created.length > 0 ? 'ok' : 'info',
-      r.created.length > 0
-        ? `导入成功：${r.created.length} 个技能`
-        : '没有新技能被导入'
-    )
-  }
-
-  const onImportDir = async (): Promise<void> => {
-    const r = await importSkillDir()
-    if (!r) return
-    await loadSkills()
-    flash(
-      r.created.length > 0 ? 'ok' : 'info',
-      r.created.length > 0
-        ? `导入成功：${r.created.length} 个技能${r.skipped.length > 0 ? `，跳过 ${r.skipped.length} 项` : ''}`
-        : `目录中没有可导入的 .md 技能${r.skipped.length > 0 ? `（跳过 ${r.skipped.length} 项）` : ''}`
-    )
+  const onImport = async (directory: boolean): Promise<void> => {
+    try {
+      const r = await (directory ? importSkillDir() : importSkillFiles())
+      if (!r) return
+      const details = r.skipped.length
+        ? `，跳过 ${r.skipped.length} 项。\n${r.skipped.slice(0, 3).join('、')}${r.skipped.length > 3 ? '…' : ''}`
+        : ''
+      flash(r.created.length ? 'ok' : 'info', `已导入 ${r.created.length} 个技能${details}`)
+    } catch (e) {
+      flash('error', e instanceof Error ? e.message : String(e))
+    }
   }
 
   return (
@@ -203,15 +205,15 @@ export function SkillsPanel(): ReactNode {
               icon={<IconUpload size={14} />}
               label="导入文件"
               priority="medium"
-              onClick={() => void onImportFiles()}
+              onClick={() => void onImport(false)}
               tooltip="从 .md 文件导入技能"
             />
             <AdaptiveButton
               icon={<IconFolder size={14} />}
               label="导入文件夹"
               priority="medium"
-              onClick={() => void onImportDir()}
-              tooltip="从目录递归收集 .md 导入"
+              onClick={() => void onImport(true)}
+              tooltip="识别 SKILL.md 入口或递归导入独立 Markdown 文件"
             />
             <AdaptiveButton
               icon={<IconPlus size={14} />}
@@ -226,8 +228,7 @@ export function SkillsPanel(): ReactNode {
       />
 
       <div className="skills-hint">
-        勾选启用的技能会成为代理的「已启用技能」，每次运行前注入提示词；技能是 Markdown
-        说明书，可随时编辑与删除。
+        启用后，代理会在绑定目录内按需读取技能正文。导入技能包时只读取 SKILL.md，参考文件和脚本不会一并导入。
       </div>
 
       {notice ? (
@@ -257,7 +258,7 @@ export function SkillsPanel(): ReactNode {
                 onClick={() => void openSkill(s.id)}
               >
                 <div className="skill-item-main">
-                  <div className="skill-item-title">
+                  <div className="skill-item-title" title={`${s.name}（id:${s.id}）`}>
                     {s.builtin ? <span className="chip" style={{ fontSize: 10 }}>内置</span> : null}
                     {/* F12：绑定目录数 —— 全局技能不显示该标记，一眼看出「哪些是按实验激活的」 */}
                     {s.scope.length > 0 ? (
@@ -279,6 +280,7 @@ export function SkillsPanel(): ReactNode {
                   <label className="skill-toggle" title={s.enabled ? '停用：不再注入提示词' : '启用：注入提示词'}>
                     <input
                       type="checkbox"
+                      aria-label={`启用 ${s.name}（${s.id}）`}
                       checked={s.enabled}
                       onChange={(e) => void onToggle(s.id, e.target.checked)}
                     />
@@ -286,6 +288,7 @@ export function SkillsPanel(): ReactNode {
                   </label>
                   <button
                     className="btn ghost icon sm danger-hover"
+                    disabled={loading}
                     title="删除技能"
                     onClick={() => void onRemove(s.id, s.name)}
                   >
@@ -312,11 +315,12 @@ export function SkillsPanel(): ReactNode {
               <div className="skills-editor-fields">
                 <div className="field" style={{ flex: 2 }}>
                   <label>名称</label>
-                  <input value={name} onChange={(e) => setName(e.target.value)} placeholder="技能名称" />
+                  <input disabled={loading} value={name} onChange={(e) => setName(e.target.value)} placeholder="技能名称" />
                 </div>
                 <div className="field" style={{ flex: 3 }}>
                   <label>描述</label>
                   <input
+                    disabled={loading}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
                     placeholder="一句话说明用途（可选）"
@@ -326,6 +330,7 @@ export function SkillsPanel(): ReactNode {
               <div className="field skills-editor-scope">
                 <label>绑定目录（留空 = 全局技能，任何实验都注入；一行一个）</label>
                 <textarea
+                  disabled={loading}
                   value={scope}
                   onChange={(e) => setScope(e.target.value)}
                   placeholder={'D:\\Lab\\OSPF\nD:\\Lab\\VLAN'}
@@ -335,6 +340,7 @@ export function SkillsPanel(): ReactNode {
               <div className="field skills-editor-content">
                 <label>内容（Markdown）</label>
                 <textarea
+                  disabled={loading}
                   value={body}
                   onChange={(e) => setBody(e.target.value)}
                   placeholder="# 技能说明&#10;&#10;在这里写操作手册…"

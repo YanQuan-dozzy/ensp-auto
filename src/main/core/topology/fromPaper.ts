@@ -1,6 +1,5 @@
-import fs from 'node:fs'
 import path from 'node:path'
-import { decodeText, decodeTopo, parseTopoXml, type TopoParseResult } from './fromProjectFile'
+import { decodeText, decodeTopo, parseTopoXml, readProjectBytes, type TopoParseResult } from './fromProjectFile'
 
 /**
  * eNSP 实验包解析（.paper）：工程文件解析（来源一）的第二入口，复用 .topo 解析器。
@@ -111,7 +110,7 @@ function sniffTopoMember(archive: PaperArchive): PaperMember | undefined {
  * 成员数据同样走 decodeTopo（gzip / BOM / UTF-8→GBK 自动识别），与独立 .topo 文件一致。
  */
 export function readPaperFile(filePath: string): TopoParseResult {
-  const archive = parsePaper(fs.readFileSync(filePath))
+  const archive = parsePaper(readProjectBytes(filePath))
   const member = findPaperMember(archive, '.topo') ?? sniffTopoMember(archive)
   if (!member) throw new Error('未在 .paper 中找到 .topo 拓扑成员')
   const decoded = decodeTopo(member.data)

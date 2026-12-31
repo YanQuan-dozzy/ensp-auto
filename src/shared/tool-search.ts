@@ -267,7 +267,7 @@ export const TOOL_META: Readonly<Record<string, ToolMeta>> = {
   },
   list_lab_templates: {
     group: '任务与模板',
-    keywords: ['模板列表', '实验模板', 'templates', 'list templates']
+    keywords: ['模板列表', '实验模板', '预览模板', '模板预览', '预览实验计划', 'templates', 'list templates', 'preview template']
   },
   run_lab_template: {
     group: '任务与模板',

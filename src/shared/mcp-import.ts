@@ -176,7 +176,26 @@ function makeUniquifier(existing: readonly McpServerConfig[]): (base: string) =>
 
 /** 配置指纹：用来识别「这段 JSON 我上次已经导过了」 */
 function fingerprint(transport: string, url: string, command: string, args: string[]): string {
-  return `${transport}\u0000${url || `${command} ${args.join(' ')}`}`
+  return JSON.stringify(transport === 'http' ? [transport, url] : [transport, command, args])
+}
+
+/** 普通参数仍可按空格输入。路径带空格或有空参数时用 JSON 数组保留参数边界。 */
+export function formatMcpArgs(args: string[]): string {
+  const plain = args.join(' ')
+  return plain.startsWith('[') || args.some((arg) => !arg || /\s/.test(arg)) ? JSON.stringify(args) : plain
+}
+
+export function parseMcpArgs(text: string): string[] {
+  const value = text.trim()
+  if (!value) return []
+  if (!value.startsWith('[')) return value.split(/\s+/)
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (Array.isArray(parsed) && parsed.every((arg) => typeof arg === 'string')) return parsed
+  } catch {
+    // 与元素类型不对共用输入提示。
+  }
+  throw new Error('启动参数应为 JSON 字符串数组，例如 ["--dir", "D:/My Lab"]')
 }
 
 type Normalized = { cfg: McpServerConfig; notes: string[] } | { skip: string }

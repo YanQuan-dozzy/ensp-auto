@@ -185,6 +185,38 @@ export function classifyHttpStatus(status: number, body: string): ProbeVerdict {
   return { level: 'warn', detail: `未预期的状态码 ${status}${suffix}` }
 }
 
+/** HTTP 2xx 也可能来自登录页或返回业务错误的代理。校验与探活请求对应的响应结构。 */
+export function classifyModelReply(provider: LlmProvider, status: number, body: string): ProbeVerdict {
+  if (status < 200 || status >= 300) return classifyHttpStatus(status, body)
+  const invalid = {
+    level: 'fail' as const,
+    detail: `端点返回 HTTP ${status}，未取得有效模型回复`,
+    hint: '请检查端点路径、服务商协议和网关。登录页面、空响应和错误对象无法验证模型可用性。'
+  }
+  let data: unknown
+  try {
+    data = JSON.parse(body)
+  } catch {
+    return invalid
+  }
+  const obj = (v: unknown): Record<string, unknown> =>
+    v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
+  const value = obj(data)
+  if (value.error || value.type === 'error') return invalid
+  const has = (list: unknown, test: (row: Record<string, unknown>) => boolean) =>
+    Array.isArray(list) && list.some(entry => test(obj(entry)))
+  const valid = provider === 'google'
+    ? has(value.candidates, c => has(obj(c.content).parts, part => typeof part.text === 'string' || !!part.functionCall))
+    : provider === 'anthropic'
+      ? has(value.content, block => typeof block.type === 'string')
+      : has(value.choices, c => {
+          const m = obj(c.message)
+          return typeof m.content === 'string' || Array.isArray(m.content) ||
+            typeof m.reasoning_content === 'string' || Array.isArray(m.tool_calls)
+        })
+  return valid ? { level: 'ok', detail: '通过' } : invalid
+}
+
 /** 网络层异常 → 结论。把「连不上」拆成 DNS / 拒绝 / 超时 / 证书四类，各自的修法完全不同 */
 export function classifyNetworkError(e: unknown): ProbeVerdict {
   const err = e as { name?: string; message?: string; code?: string; cause?: { code?: string } }

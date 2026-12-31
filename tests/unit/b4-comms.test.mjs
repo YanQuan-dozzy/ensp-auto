@@ -16,6 +16,8 @@ import {
   parseInterfaceBrief
 } from '../.build/harness.mjs'
 import { MockVrp } from '../mock-device/MockVrp.mjs'
+import net from 'node:net'
+import { once } from 'node:events'
 
 /**
  * 通信层正确性（B4：N10 / N28 / N29 / N30 / N38 / N39）。
@@ -203,6 +205,95 @@ test('N29 charDelayMs：中断后旧 payload 的剩余字节不再下发（不�
 })
 
 // ———————————————————————————— N30：远端断开清理 ————————————————————————————
+
+function pendingConnection(t) {
+  const store = new JsonStore(path.join(tmpDir(t), 'settings.json'))
+  const states = []
+  const mgr = new SessionManager(store, {
+    getSettings: () => store.getSettings(), onRaw() {}, onClosed() {},
+    onStateChanged: (device) => states.push(device)
+  })
+  const sockets = []
+  const server = net.createServer((socket) => {
+    sockets.push(socket)
+    socket.on('error', () => {})
+    socket.on('data', () => {})
+  })
+  t.after(() => {
+    mgr.closeAll()
+    for (const socket of sockets) socket.destroy()
+    server.close()
+  })
+  return { server, mgr, states, store }
+}
+
+test('注销握手中的连接后立即重连，旧请求不得复活或清掉新会话', async (t) => {
+  const { server, mgr, states } = pendingConnection(t)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const port = server.address().port
+  const id = '127.0.0.1:' + port
+  const first = mgr.connect(port)
+  const [old] = await once(server, 'connection')
+  const closed = once(old, 'close')
+  const cancelled = assert.rejects(first, /取消|中止/)
+  mgr.forget(id)
+  const second = mgr.connect(port)
+  const result = await Promise.race([second.then(() => 'early', () => 'blocked'), once(server, 'connection')])
+  assert.ok(Array.isArray(result), '不能阻止新的连接')
+  const [fresh] = result
+  fresh.on('data', () => fresh.write('\r\n<New>'))
+  fresh.write('<New>')
+  await Promise.all([cancelled, closed, second])
+  assert.equal(mgr.require(id).name, 'New')
+  assert.equal(states.filter((s) => s.connected).length, 1)
+})
+
+test('连接期间关闭全部会话或取消任务，未完成的 TCP 和 SSH 握手立即释放', async (t) => {
+  const { server, mgr, states } = pendingConnection(t)
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const port = server.address().port
+  for (const kind of ['tcp', 'ssh', 'signal']) {
+    const ctrl = new AbortController()
+    const request = kind === 'ssh'
+      ? mgr.connectSsh({ host: '127.0.0.1', port, username: 'test', auth: { type: 'password', password: 'mock' } })
+      : mgr.connect(port, undefined, ctrl.signal)
+    const [socket] = await once(server, 'connection')
+    const cancelled = assert.rejects(request, /取消|中止/)
+    if (kind === 'signal') ctrl.abort()
+    else mgr.closeAll()
+    assert.ok(await waitFor(() => socket.destroyed, 1500))
+    await cancelled
+    assert.deepEqual(mgr.list(), [])
+  }
+  assert.deepEqual(states, [])
+})
+
+test('取消后迟到的型号探测和命令收尾不会把已删除设备加回列表', async (t) => {
+  const { mgr, states } = pendingConnection(t)
+  const mock = new MockVrp({ delayMs: 150 })
+  t.after(() => mock.close())
+  const device = await mgr.connect(await mock.listen())
+  const probe = mgr.probeDevice(device.id)
+  mgr.forget(device.id)
+  states.length = 0
+  assert.equal(await probe, undefined)
+  assert.deepEqual(states, [])
+  assert.deepEqual(mgr.list(), [])
+})
+
+test('握手后的关分页命令期间断线不能返回已连接', async (t) => {
+  const { mgr, server } = pendingConnection(t)
+  server.on('connection', (socket) => {
+    socket.write('<Huawei>')
+    socket.once('data', () => socket.end())
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  await assert.rejects(mgr.connect(server.address().port), /关闭|断开/)
+  assert.deepEqual(mgr.list(), [])
+})
 
 test('N30 远端断开：会话与设备锁都被清理，并广播离线状态', async (t) => {
   const dir = tmpDir(t)

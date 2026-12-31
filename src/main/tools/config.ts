@@ -1,3 +1,5 @@
+import { setTimeout as wait } from 'node:timers/promises'
+import { asEvidence, readEvidence } from '../core/verify/evidence'
 import type {
   CommandResult,
   DeviceId,
@@ -11,6 +13,7 @@ import { genRollbackCommands } from '../core/rollback'
 import { explainVrpError, preflightCommands } from '../core/knowledge/vrp-errors'
 import { ensureSystemView, ensureUserView, type NavSession } from '../core/session/viewNav'
 import { matchPromptTail } from '../core/telnet/prompt'
+import { CONFIRM_RE } from '../core/telnet/patterns'
 import { diffLines } from './command'
 import {
   fail,
@@ -33,8 +36,6 @@ import {
  * apply_config 与 restore_snapshot 共用同一条「下发」管道（executeCommands）：
  * 危险扫描 → 进系统视图 → 逐条下发读回显判定 → 任一失败即停。
  */
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
 const EXPECTATION_MODES: readonly ExpectationMode[] = ['contains', 'notContains', 'regex']
 
@@ -97,6 +98,26 @@ function isExpectation(v: unknown): v is Expectation {
   return EXPECTATION_MODES.includes(e.mode)
 }
 
+/** 所有本地能判断的期望错误必须在采集快照、切视图和下发之前返回。 */
+function expectationError(exp: Expectation): string | null {
+  if (!isExpectation(exp)) return 'expectation 非法：需提供 command/expect/mode'
+  if (exp.times !== undefined && (!Number.isInteger(exp.times) || exp.times < 1 || exp.times > 10)) {
+    return '期望校验次数必须是 1 到 10 之间的整数'
+  }
+  const danger = classifyDanger(exp.command)
+  if (danger.dangerous) return `校验命令命中危险清单，已拒绝：${danger.reason ?? exp.command}`
+  if (!isReadOnlyCommand(exp.command)) return `校验命令必须是只读命令：${exp.command}`
+  if (exp.mode === 'regex') {
+    try {
+      assertSafeRegex(exp.expect)
+      new RegExp(exp.expect, 'i')
+    } catch (error) {
+      return `期望校验的表达式不可用：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  return null
+}
+
 interface StepFailed {
   index: number
   command: string
@@ -118,7 +139,7 @@ interface ExecOutcome {
   /** v2.28：被策略放行的危险命令（确认框已关闭时），供调用方留痕 */
   skippedCommand?: string
   /** 视图导航失败：哪一步（用户视图 / 系统视图）+ 原因 */
-  navError?: { view: 'system' | 'user'; error: string }
+  navError?: { view: 'system' | 'user'; error: string; code: string }
   awaitingConfirm?: StepAwaitingConfirm
   /**
    * v2.30：命令回显已结束但**设备没有回到提示符** —— 无法确认它真的执行完了。
@@ -226,17 +247,26 @@ async function executeCommands(
     if (gate.note) skippedCommand ??= c
   }
 
+  const stopped = (applied: string[]): ExecOutcome => ({
+    applied, failed: { index: applied.length, command: commands[applied.length] ?? '', errorCode: 'ABORTED', error: '任务已停止' }
+  })
+  if (signal?.aborted) return stopped([])
   const nav =
     targetView === 'user'
       ? await ensureUserView(session, signal)
       : await ensureSystemView(session, signal)
+  if (signal?.aborted) return stopped([])
   if (!nav.ok) {
-    return { applied: [], navError: { view: targetView, error: nav.error ?? '无法切换视图' } }
+    return {
+      applied: [],
+      navError: { view: targetView, error: nav.error ?? '无法切换视图', code: nav.errorCode ?? 'FAILED' }
+    }
   }
 
   const applied: string[] = []
   for (let i = 0; i < commands.length; i++) {
     const c = commands[i]!
+    if (signal?.aborted) return stopped(applied)
     const r = await session.exec(c, {
       timeoutMs: 15000,
       ...(signal ? { signal } : {})
@@ -266,6 +296,10 @@ async function executeCommands(
     if (r.settled !== 'prompt' && !r.prompt && !tailLooksLikePrompt(r)) {
       return { applied, unsettled: { index: i, command: c } }
     }
+    const checked = asEvidence(r)
+    if (!checked.ok) {
+      return { applied, failed: { index: i, command: c, errorCode: checked.errorCode ?? 'FAILED', error: checked.error ?? '配置回显不完整' } }
+    }
     applied.push(c)
   }
   return { applied, ...(skippedCommand ? { skippedCommand } : {}) }
@@ -276,39 +310,14 @@ async function runExpectation(
   session: { exec(cmd: string, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<CommandResult> },
   exp: Expectation,
   signal: AbortSignal | undefined
-): Promise<{ pass: boolean; actual: string; invalid?: boolean; reason?: string }> {
-  /*
-   * N2 / N13：expectation.command 来自模型参数，而本函数既被 risk:'read' 的
-   * verify_expectation 直接调用，也被 apply_config 复用。工具级 risk 挡不住参数级
-   * 任意命令 —— 不在这里兜底，就等于「以只读身份执行任意命令」：
-   * ① 计划模式的 PLAN_MODE_READONLY 硬约束被架空（它只按工具级 risk 判）；
-   * ② 对外 MCP 出口只过滤 danger 工具，同一条旁路被绕过。
-   * 校验命令本就只能是只读命令，这里同时做危险扫描与只读白名单两道强校验。
-   */
-  const danger = classifyDanger(exp.command)
-  if (danger.dangerous) {
-    return {
-      pass: false,
-      actual: '',
-      invalid: true,
-      reason: `校验命令命中危险清单，已拒绝：${danger.reason ?? exp.command}`
-    }
-  }
-  if (!isReadOnlyCommand(exp.command)) {
-    return {
-      pass: false,
-      actual: '',
-      invalid: true,
-      reason: `校验命令必须是只读命令（display / show / dir / more / ping / tracert）：${exp.command}`
-    }
-  }
+): Promise<{ pass: boolean; actual: string; invalid?: boolean; reason?: string; error?: { code: string; message: string } }> {
   const times = Math.max(1, Math.min(10, exp.times ?? 1))
+  const stopped = { pass: false, actual: '', error: { code: 'ABORTED', message: '期望校验已停止' } }
   let last = ''
   for (let i = 0; i < times; i++) {
-    const r = await session.exec(exp.command, {
-      timeoutMs: 15000,
-      ...(signal ? { signal } : {})
-    })
+    if (signal?.aborted) return stopped
+    const r = await readEvidence(session, exp.command, 15000, signal)
+    if (signal?.aborted || r.errorCode === 'ABORTED') return stopped
     if (r.ok) {
       last = r.clean
       let pass: boolean
@@ -324,8 +333,17 @@ async function runExpectation(
         }
       }
       if (pass) return { pass: true, actual: r.clean }
+    } else if (i === times - 1 || r.awaitingConfirm || (r.errorCode !== 'BUSY' && r.errorCode !== 'TIMEOUT')) {
+      return { pass: false, actual: r.clean, error: { code: r.errorCode ?? 'FAILED', message: r.error ?? '校验命令失败' } }
     }
-    if (i < times - 1) await sleep(500)
+    if (i < times - 1) {
+      try {
+        await wait(500, undefined, { signal })
+      } catch (e) {
+        if (signal?.aborted) return stopped
+        throw e
+      }
+    }
   }
   return { pass: false, actual: last }
 }
@@ -405,15 +423,18 @@ export const applyConfig: ToolSpec<{
       return fail('NOT_CONNECTED', `设备未连接：${deviceId}`, metaOf(t0, deviceId))
     }
 
-    const commands = Array.isArray(args.commands)
-      ? args.commands.map((c) => String(c).trim()).filter((c) => c.length > 0)
-      : []
+    if (ctx.signal?.aborted) return fail('ABORTED', '配置任务已停止', metaOf(t0, deviceId))
+    if (!Array.isArray(args.commands) || args.commands.some((c) => typeof c !== 'string')) {
+      return fail('BAD_PARAM', 'commands 必须是命令字符串数组', metaOf(t0, deviceId))
+    }
+    const commands = args.commands.map((c) => c.trim()).filter(Boolean)
     if (!commands.length) return fail('BAD_PARAM', 'commands 不能为空', metaOf(t0, deviceId))
-    if (!args.description?.trim()) {
+    if (typeof args.description !== 'string' || !args.description.trim()) {
       return fail('BAD_PARAM', '请提供 description 说明变更意图', metaOf(t0, deviceId))
     }
-    if (args.expectation !== undefined && !isExpectation(args.expectation)) {
-      return fail('BAD_PARAM', 'expectation 非法：需提供 command/expect/mode', metaOf(t0, deviceId))
+    if (args.expectation !== undefined) {
+      const invalid = expectationError(args.expectation)
+      if (invalid) return fail('BAD_PARAM', invalid, metaOf(t0, deviceId))
     }
 
     /*
@@ -468,10 +489,11 @@ export const applyConfig: ToolSpec<{
         timeoutMs: 30000,
         ...(ctx.signal ? { signal: ctx.signal } : {})
       })
+      if (ctx.signal?.aborted || cur.errorCode === 'ABORTED') return fail('ABORTED', '快照采集已停止', metaOf(t0, deviceId))
       if (!cur.ok) {
         return fail('NO_SNAPSHOT', `快照采集失败：${cur.error ?? '命令执行失败'}`, metaOf(t0, deviceId))
       }
-      const complete = !cur.truncated && !cur.decodeIssues
+      const complete = asEvidence(cur).ok
       const saved = ctx.snapshots.save(
         deviceId,
         cur.clean,
@@ -481,6 +503,9 @@ export const applyConfig: ToolSpec<{
       snapshotId = saved.id
       snapshotComplete = saved.complete
       snapshotText = cur.clean
+      if (!complete) {
+        return fail('SNAPSHOT_INCOMPLETE', '变更前快照不完整，未下发配置。请检查设备提示、回显上限及编码后重新采集', metaOf(t0, deviceId))
+      }
     } else {
       const existing = ctx.snapshots.get(deviceId, snapshotId)
       if (!existing) {
@@ -490,7 +515,7 @@ export const applyConfig: ToolSpec<{
       if (existing.complete === false) {
         return fail(
           'SNAPSHOT_INCOMPLETE',
-          `快照 ${snapshotId} 采集时不完整（超过设备回显上限），不能作为本次变更的回滚依据；` +
+          `快照 ${snapshotId} 采集时不完整，不能作为本次变更的回滚依据。` +
             '请先用 save_config_snapshot 重新采集一份完整快照',
           metaOf(t0, deviceId)
         )
@@ -499,6 +524,7 @@ export const applyConfig: ToolSpec<{
       // 到这里 complete 必然不是 false（上面已提前返回）
       snapshotComplete = existing.complete
       snapshotText = ctx.snapshots.read(deviceId, existing.id)
+      if (snapshotText === null) return fail('NO_SNAPSHOT', '变更前快照正文缺失，未下发配置', metaOf(t0, deviceId))
     }
     const snapshotInfo = { snapshotId, snapshotComplete }
 
@@ -536,7 +562,9 @@ export const applyConfig: ToolSpec<{
     }
     if (execOutcome.navError) {
       const which = execOutcome.navError.view === 'user' ? '用户视图' : '系统视图'
-      return fail('FAILED', `无法切换到${which}：${execOutcome.navError.error}`, metaOf(t0, deviceId))
+      const error = { code: execOutcome.navError.code, message: `无法切换到${which}：${execOutcome.navError.error}` }
+      log('failed', { error })
+      return { ok: false, error, data: { applied: [], ...snapshotInfo } as never, meta: metaOf(t0, deviceId) }
     }
 
     // 设备停在 [Y/N]：上报为「半途中止」，不替用户应答、也不继续下发（决策 D3）
@@ -657,10 +685,13 @@ export const applyConfig: ToolSpec<{
         return fail('BAD_PARAM', msg, meta)
       }
       if (!e.pass) {
-        log('failed', { verified: false, error: { code: 'EXPECTATION_UNMET', message: '期望校验未通过' } })
+        const error = e.error
+          ? { code: e.error.code, message: `配置已下发，无法确认结果：${e.error.message}` }
+          : { code: 'EXPECTATION_UNMET', message: '配置已下发但未达到期望状态，请修正或回滚' }
+        log('failed', { verified: false, error })
         return {
           ok: false,
-          error: { code: 'EXPECTATION_UNMET', message: '配置已下发但未达到期望状态，请修正或回滚' },
+          error,
           data: {
             applied: execOutcome.applied,
             verified: false,
@@ -675,15 +706,15 @@ export const applyConfig: ToolSpec<{
 
     // 变更前后 diff（供变更记录与报告）
     let diff: { added: string[]; removed: string[] } | undefined
-    if (snapshotText !== null) {
+    if (snapshotText !== null && !ctx.signal?.aborted) {
       const after = await session.exec('display current-configuration', {
         timeoutMs: 30000,
         ...(ctx.signal ? { signal: ctx.signal } : {})
       })
-      if (after.ok) diff = diffLines(snapshotText, after.clean)
+      if (asEvidence(after).ok) diff = diffLines(snapshotText, after.clean)
     }
 
-    log('ok', { verified: verified ?? true })
+    log('ok', verified === undefined ? {} : { verified })
     return ok(
       {
         applied: execOutcome.applied,
@@ -743,13 +774,11 @@ export const verifyExpectation: ToolSpec<{
     if (!EXPECTATION_MODES.includes(args.mode)) {
       return fail('BAD_PARAM', `mode 非法：${args.mode}`, metaOf(t0, deviceId))
     }
-    const exp: Expectation = {
-      command: args.command,
-      expect: args.expect,
-      mode: args.mode,
-      ...(Number.isFinite(args.times) ? { times: args.times } : {})
-    }
+    const exp: Expectation = args
+    const invalid = expectationError(exp)
+    if (invalid) return fail('BAD_PARAM', invalid, metaOf(t0, deviceId))
     const r = await runExpectation(session, exp, ctx.signal)
+    if (r.error) return fail(r.error.code, r.error.message, metaOf(t0, deviceId))
     if (r.invalid) {
       return fail('BAD_PARAM', r.reason ?? '正则表达式无效，无法校验', metaOf(t0, deviceId))
     }
@@ -763,7 +792,7 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
   name: 'restore_snapshot',
   description:
     '把设备配置回滚到指定快照（默认最近一份）。自动对比当前配置生成撤销命令并下发。' +
-    '主动回滚会触发人工确认闸门；同一任务内 apply_config 失败后的自动回滚走内部路径不弹窗。',
+    '主动回滚需要人工批准。下发前复核当前配置，结束后重新读取配置并核对快照。',
   risk: 'write',
   scope: 'device',
   schema: Type.Object(
@@ -784,6 +813,7 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
     if (!session) {
       return fail('NOT_CONNECTED', `设备未连接：${deviceId}`, metaOf(t0, deviceId))
     }
+    if (ctx.signal?.aborted) return fail('ABORTED', '回滚已停止', metaOf(t0, deviceId))
     if (!args.reason?.trim()) {
       return fail('BAD_PARAM', '请提供 reason 说明回滚原因', metaOf(t0, deviceId))
     }
@@ -807,7 +837,7 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
         .find((s) => s.complete !== false)
       return fail(
         'SNAPSHOT_INCOMPLETE',
-        `快照 ${snap.id}（${snap.label}）采集时不完整（超过设备回显上限），不能作为回滚基线。` +
+        `快照 ${snap.id}（${snap.label}）采集时不完整，不能作为回滚基线。` +
           (fallback
             ? `可改用更早的完整快照 ${fallback.id}（${fallback.label}），或重新采集一份完整快照。`
             : '请在设备空闲时用 save_config_snapshot 重新采集一份完整快照。'),
@@ -815,22 +845,21 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
       )
     }
     const snapText = ctx.snapshots.read(deviceId, snap.id)
-    if (snapText === null) {
+    if (!snapText?.trim()) {
       return fail('NO_SNAPSHOT', `快照正文缺失：${snap.id}`, metaOf(t0, deviceId))
     }
 
-    const cur = await session.exec('display current-configuration', {
-      timeoutMs: 30000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const cur = await readEvidence(session, 'display current-configuration', 30000, ctx.signal)
     if (!cur.ok) {
       return failFromCommand(cur, 'FAILED', metaOf(t0, deviceId))
     }
 
+    if (ctx.signal?.aborted) return fail('ABORTED', '回滚已停止', metaOf(t0, deviceId))
+    if (!cur.clean.trim()) return fail('UNSETTLED', '设备返回空配置，无法生成回滚计划', metaOf(t0, deviceId))
     const plan = genRollbackCommands(snapText, cur.clean)
     const meta = metaOf(t0, deviceId)
 
-    const log = (result: 'ok' | 'failed' | 'rejected'): void => {
+    const log = (result: 'ok' | 'failed' | 'rejected', error?: { code: string; message: string }): void => {
       ctx.changes.add({
         deviceId,
         kind: 'restore',
@@ -841,14 +870,22 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
         result,
         verified: result === 'ok',
         ...(result === 'failed'
-          ? { error: { code: 'FAILED', message: '回滚命令执行失败' } }
+          ? { error: error ?? { code: 'FAILED', message: '回滚命令执行失败' } }
           : {})
       })
     }
 
+    const stop = (code: string, message: string, applied: string[] = []): ToolResult => {
+      const error = { code, message }
+      log('failed', error)
+      return {
+        ok: false, error, meta: metaOf(t0, deviceId),
+        data: { appliedCommands: applied.length, applied, verified: false, snapshotId: snap.id } as never
+      }
+    }
     if (!plan.commands.length) {
       log('ok')
-      return ok({ ok: true, appliedCommands: 0, upToDate: true } as never, meta)
+      return ok({ ok: true, appliedCommands: 0, upToDate: true, verified: true } as never, meta)
     }
 
     // 主动回滚必须经人工确认（TOOLS.md §4.3 restore_snapshot 的闸门策略）
@@ -860,6 +897,7 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
       consequence:
         '将撤销自该快照以来此设备上的全部配置变更。若期间有人手工改动过配置，也会被一并覆盖。'
     })
+    if (ctx.signal?.aborted) return stop('ABORTED', '回滚已停止，未下发命令')
     if (!approved) {
       log('rejected')
       return fail(
@@ -867,6 +905,13 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
         '回滚未获批准：用户拒绝了本次回滚，或任务已中止 / 当前出口（如 MCP）不支持人工确认',
         meta
       )
+    }
+
+    // 人工确认可能持续很久，期间终端操作或外部改动会使之前生成的撤销命令失效。
+    const latest = await readEvidence(session, 'display current-configuration', 30000, ctx.signal)
+    if (!latest.ok) return stop(latest.errorCode ?? 'FAILED', latest.error ?? '回滚前复核失败')
+    if (latest.clean.trim() !== cur.clean.trim()) {
+      return stop('CONFIG_CHANGED', '审批期间运行配置发生变化，未执行原回滚计划。请重新比较快照后再决定是否回滚')
     }
 
     // v2.28：命令级清单同样受「危险操作需人工确认」开关管辖（与 apply_config 一致）。
@@ -878,11 +923,11 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
       ctx.commandGateRelease !== true
     )
     if (outcome.blockedCommand) {
-      return fail('DANGER_COMMAND_BLOCKED', `回滚命令命中危险清单，已中断：${outcome.blockedCommand}`, meta)
+      return stop('DANGER_COMMAND_BLOCKED', `回滚命令命中危险清单，已中断：${outcome.blockedCommand}`)
     }
     if (outcome.navError) {
       const which = outcome.navError.view === 'user' ? '用户视图' : '系统视图'
-      return fail('FAILED', `无法切换到${which}：${outcome.navError.error}`, meta)
+      return stop(outcome.navError.code, `无法切换到${which}：${outcome.navError.error}`)
     }
     if (outcome.awaitingConfirm) {
       const ac = outcome.awaitingConfirm
@@ -908,7 +953,7 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
     }
     if (outcome.failed) {
       const f = outcome.failed
-      log('failed')
+      log('failed', { code: f.errorCode, message: f.error })
       return {
         ok: false,
         error: { code: f.errorCode, message: f.error },
@@ -936,20 +981,35 @@ export const restoreSnapshot: ToolSpec<{ deviceId: string; snapshotId?: string; 
       }
     }
 
+    if (ctx.signal?.aborted) return stop('ABORTED', '回滚命令已下发，任务停止前未核对结果', outcome.applied)
+    const checked = await readEvidence(session, 'display current-configuration', 30000, ctx.signal)
+    if (!checked.ok) {
+      return stop(checked.errorCode ?? 'FAILED', `回滚命令已下发，无法复核：${checked.error ?? '读取配置失败'}`, outcome.applied)
+    }
+    if (!checked.clean.trim() || genRollbackCommands(snapText, checked.clean).commands.length > 0) {
+      return stop('VERIFY_FAILED', '回滚后配置仍与快照有差异，请先查看差异再决定如何修正', outcome.applied)
+    }
     log('ok')
     return ok(
       {
         ok: true,
+        verified: true,
         appliedCommands: outcome.applied.length,
         applied: outcome.applied,
         diff: { added: plan.added, removed: plan.removed }
       } as never,
-      meta
+      metaOf(t0, deviceId)
     )
   })
 }
 
 // ———————————————————— save_configuration ————————————————————
+
+/** 只回应本次命令触发且仍挂起的 Y/N，避免把认证或人工已处理的提示当作确认。 */
+function canConfirm(r: CommandResult, pending: string, signal?: AbortSignal): boolean {
+  return r.ok && r.awaitingConfirm && !!r.confirmText && r.confirmText === pending &&
+    CONFIRM_RE.test(r.confirmText) && !signal?.aborted
+}
 
 export const saveConfiguration: ToolSpec<{ deviceId: string }> = {
   name: 'save_configuration',
@@ -963,7 +1023,7 @@ export const saveConfiguration: ToolSpec<{ deviceId: string }> = {
     { additionalProperties: false }
   ),
   summarize: () => '保存配置到启动配置',
-  handler: async (args, ctx) => {
+  handler: withDeviceLock('save_configuration', async (args, ctx) => {
     const t0 = Date.now()
     const deviceId = args.deviceId
     const session = ctx.sessions.get(deviceId)
@@ -975,19 +1035,25 @@ export const saveConfiguration: ToolSpec<{ deviceId: string }> = {
       timeoutMs: 15000,
       ...(ctx.signal ? { signal: ctx.signal } : {})
     })
-    let okFlag = r.ok
-    let errorText = r.error
-    let errorCode = r.errorCode
-    if (okFlag && r.awaitingConfirm) {
-      const y = await session.exec('y', {
-        timeoutMs: 5000,
+    let after = r
+    if (canConfirm(r, session.awaitingConfirmText, ctx.signal)) {
+      after = await session.exec('y', {
+        timeoutMs: 15000,
         ...(ctx.signal ? { signal: ctx.signal } : {})
       })
-      okFlag = y.ok
-      errorText = y.error
-      errorCode = y.errorCode
     }
 
+    let error = !after.ok
+      ? { code: after.errorCode ?? 'FAILED', message: after.error ?? '保存失败' }
+      : undefined
+    if (!error && after.awaitingConfirm) {
+      error = ctx.signal?.aborted
+        ? { code: 'ABORTED', message: '任务已停止，请在终端核对保存提示' }
+        : { code: 'INCOMPLETE', message: '保存还需设备确认，请在终端核对当前提示' }
+    }
+    if (!error && after.settled !== 'prompt' && !after.prompt && !tailLooksLikePrompt(after)) {
+      error = { code: 'UNSETTLED', message: '设备未回到提示符，无法确认保存结果，请复核启动配置' }
+    }
     const latest = ctx.snapshots.latest(deviceId)
     ctx.changes.add({
       deviceId,
@@ -996,15 +1062,13 @@ export const saveConfiguration: ToolSpec<{ deviceId: string }> = {
       ...(latest ? { snapshotId: latest.id } : {}),
       description: '保存配置到启动配置',
       commands: ['save'],
-      result: okFlag ? 'ok' : 'failed',
-      ...(okFlag ? {} : { error: { code: errorCode ?? 'FAILED', message: errorText ?? '保存失败' } })
+      result: error ? 'failed' : 'ok',
+      ...(error ? { error } : {})
     })
 
-    if (!okFlag) {
-      return fail(errorCode ?? 'FAILED', errorText ?? '保存失败', metaOf(t0, deviceId))
-    }
+    if (error) return fail(error.code, error.message, metaOf(t0, deviceId))
     return ok({ saved: true } as never, metaOf(t0, deviceId))
-  }
+  })
 }
 
 // ———————————————————— reset_saved_configuration ————————————————————
@@ -1085,7 +1149,7 @@ export const resetSavedConfiguration: ToolSpec<{ deviceId: string; reason: strin
     // 第 3 步：应答本条命令自己触发的确认提示（仅此一次，且只在获批后走到这里）
     let after = r
     let answered = false
-    if (r.awaitingConfirm) {
+    if (canConfirm(r, session.awaitingConfirmText, ctx.signal)) {
       answered = true
       after = await session.exec('y', {
         timeoutMs: 15000,
@@ -1095,13 +1159,14 @@ export const resetSavedConfiguration: ToolSpec<{ deviceId: string; reason: strin
 
     if (after.awaitingConfirm) {
       const next = after.confirmText ?? '[Y/N]'
-      const message =
-        `已应答「y」，但设备随即停在另一处确认提示：${next}。设备仍处于等待应答状态，` +
-        `请用 answer_device_prompt({ deviceId: '${deviceId}', answer: 'y' 或 'n', reason: '…' }) 继续应答。`
-      log('failed', { code: 'INCOMPLETE', message })
+      const message = answered
+        ? `已应答「y」，但设备随即停在另一处确认提示：${next}。请核实后用 answer_device_prompt 继续应答。`
+        : '未自动应答，请在终端核对当前提示与启动配置状态'
+      const code = ctx.signal?.aborted ? 'ABORTED' : 'INCOMPLETE'
+      log('failed', { code, message })
       return {
         ok: false,
-        error: { code: 'INCOMPLETE', message },
+        error: { code, message },
         data: { answered, nextPrompt: next } as never,
         meta: metaOf(t0, deviceId)
       }

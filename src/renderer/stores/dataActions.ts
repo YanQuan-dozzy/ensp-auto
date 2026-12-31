@@ -4,7 +4,6 @@
 import type { SessionNode, Settings, Topology, TopologyLink, TopologyNode } from '@shared/types'
 import type { ScanProgress } from '@shared/api'
 import { EVENT } from '@shared/channels'
-import { computeAutoLayout, sourcePosOf } from '@/features/topology/autoLayout'
 import type { AppState, SliceGet, SliceSet } from './appState'
 import {
   applyTheme,
@@ -26,11 +25,8 @@ import {
  * 覆盖成旧会话的内容，界面与 `activeRootId` 不一致（点 B 却看到 A 的消息）。
  * 交付时给每次载入编号，回来时比对序号，过期的响应直接丢弃。
  *
- * 放模块级而不是 store：它只是「最近一次请求」的记号，不需要触发任何重渲染；
- * 全应用只有一个 store 实例，不存在串味。
+ * 序号保留在每个 store 的闭包内，改变它无需触发渲染。
  */
-let sessionLoadSeq = 0
-
 export function dataActions(
   set: SliceSet,
   get: SliceGet
@@ -39,6 +35,7 @@ export function dataActions(
   | 'init'
   | 'retryStartup'
   | 'loadSessions'
+  | 'invalidateSessionView'
   | 'newSession'
   | 'continueFrom'
   | 'openSession'
@@ -72,23 +69,50 @@ export function dataActions(
   | 'importSkillDir'
   | 'importSkillPath'
 > {
+  let sessionLoadSeq = 0
+  let skillToggleSeq = 0
+  let pendingRootId: string | null = null
+  let resumeSeq = 0
+  let saveSeq = 0
+  let keyStatusSeq = 0
+  let settingsBroadcast = 0
+  let themeSeq = 0
+  // 分字段记录已成功的保存。晚到的旧响应仍可补回未被后续操作修改的字段。
+  const applied = new Map<keyof Settings, number>()
+
+  function keyStatus(seq: number, hasApiKey: boolean, configuredProfileIds: string[]) {
+    if (seq < keyStatusSeq) return {}
+    keyStatusSeq = seq
+    return { hasApiKey, configuredProfileIds }
+  }
+
   /**
-   * 拉树 + 建「UI 消息 → 树节点」映射（v2.12）。失败/不可用返回 null，由调用方给提示。
+   * 建立「UI 消息 → 树节点」映射。未命中返回 null，已过期或已提示的请求返回 undefined。
    *
    * 为什么每次现拉而不是缓存：live 视图的消息 id 是渲染层自增的 `m<seq>`，
    * 与树节点 id（`n-<uuid>`）是两套；映射只能靠「同一事件序列产出、角色计数一致」
    * 来对齐，而树在任务推进中随时在变 —— 用时现拉 + 现对齐才不会拿到过期快照。
    */
   async function resolveTreeBinding(
-    get: SliceGet,
     msgId: string
-  ): Promise<{ rootId: string; nodeId: string; nodes: SessionNode[] } | null> {
+  ): Promise<{ rootId: string; nodeId: string; nodes: SessionNode[]; current: () => boolean } | null | undefined> {
     const rootId = get().activeRootId
     if (!rootId) return null
-    const nodes = await window.api.session.get(rootId)
+    const seq = ++sessionLoadSeq
+    pendingRootId = null
+    const current = (): boolean =>
+      seq === sessionLoadSeq && get().activeRootId === rootId && !get().agentRunning
+    let nodes: SessionNode[]
+    try {
+      nodes = await window.api.session.get(rootId)
+    } catch (e) {
+      if (current()) get().noteSystemMessage(`读取会话失败：${errorText(e)}`)
+      return
+    }
+    if (!current()) return
     const map = matchTreeNodes(get().messages, nodes)
     const nodeId = map.get(msgId)
-    return nodeId ? { rootId, nodeId, nodes } : null
+    return nodeId ? { rootId, nodeId, nodes, current } : null
   }
 
   /**
@@ -103,37 +127,71 @@ export function dataActions(
     startNodeId: string | null,
     extra?: Partial<AppState>
   ): Promise<boolean> {
+    if (get().agentRunning) return false
     const seq = ++sessionLoadSeq
-    const nodes = await window.api.session.get(rootId)
-    if (seq !== sessionLoadSeq) return false
-    const todos = await window.api.session.todos(rootId).catch(() => [])
-    if (seq !== sessionLoadSeq) return false
-    set({
-      activeRootId: rootId,
-      activeStartNodeId: startNodeId,
-      messages: nodesToMessages(nodes),
-      // R3：切换会话时清掉上一段流式正文（它属于旧会话）
-      streamingText: null,
-      queueCount: 0,
-      agentTodos: todos,
-      ...extra
-    })
-    return true
+    pendingRootId = rootId
+    try {
+      const [nodes, todos] = await Promise.all([
+        window.api.session.get(rootId),
+        window.api.session.todos(rootId).catch(() => [])
+      ])
+      if (seq !== sessionLoadSeq) return false
+      if (nodes.length === 0) throw new Error('会话不存在或内容已损坏')
+      resumeSeq++
+      set({
+        activeRootId: rootId,
+        activeStartNodeId: startNodeId,
+        messages: nodesToMessages(nodes),
+        streamingText: null,
+        queueCount: 0,
+        agentTodos: todos,
+        ...extra
+      })
+      return true
+    } catch (e) {
+      if (seq !== sessionLoadSeq) return false
+      get().noteSystemMessage(`读取会话失败：${errorText(e)}`)
+      return false
+    } finally {
+      if (seq === sessionLoadSeq) pendingRootId = null
+    }
+  }
+
+  // 主进程写失败时已回滚。这里只读回保存的图，避免重新采集设备邻居。
+  async function recoverTopology(action: string, error: unknown): Promise<void> {
+    const before = get().topology
+    let detail = '已恢复上次保存的版本'
+    try {
+      const topology = await window.api.topology.get()
+      if (get().topology === before) set({ topology })
+    } catch {
+      detail = '无法重新读取拓扑，请刷新后核对'
+    }
+    get().noteSystemMessage(`拓扑${action}失败：${errorText(error)}（${detail}）`)
   }
 
   return {
     async init() {
-      ensureSubscribed(set, get)
+      ensureSubscribed(set, get, (settings) => {
+        settingsBroadcast++
+        set({ settings })
+      })
       try {
-        const { settings, hasApiKey, configuredProfileIds } = await window.api.settings.get()
+        const before = settingsBroadcast
+        const seq = ++saveSeq
+        const payload = await window.api.settings.get()
+        const settings = before === settingsBroadcast && seq === saveSeq ? payload.settings : get().settings
         applyTheme(settings.theme)
-        set({ settings, hasApiKey, configuredProfileIds, ready: true })
+        set({ settings, ...keyStatus(seq, payload.hasApiKey, payload.configuredProfileIds), ready: true })
 
         // v2.33：彼此独立的启动加载改为并行（之前 6 次 IPC 串行 await，慢盘/大历史时
         // 首屏可交互被逐个放大）。各 load* 自己内部兜底错误，互不依赖；
         // topology.get 失败仍按启动失败处理（与旧行为一致）。
-        const [topology] = await Promise.all([
-          window.api.topology.get(),
+        const beforeLoad = get().topology
+        await Promise.all([
+          window.api.topology.get().then((topology) => {
+            if (get().topology === beforeLoad) set({ topology })
+          }),
           get().loadSessions(),
           get().loadSkills(),
           get().loadMcpServers(),
@@ -141,7 +199,6 @@ export function dataActions(
           get().loadResumable(),
           get().refreshDevices()
         ])
-        set({ topology })
       } catch (e) {
         // 启动失败不白屏：把错误亮给用户并提供重试
         set({ startupError: e instanceof Error ? e.message : String(e), ready: false })
@@ -162,7 +219,18 @@ export function dataActions(
       }
     },
 
+    invalidateSessionView() {
+      sessionLoadSeq++
+      resumeSeq++
+      pendingRootId = null
+    },
+
     newSession() {
+      if (get().agentRunning) {
+        get().noteSystemMessage('请先停止当前任务或等它结束，再新建会话', 'info')
+        return
+      }
+      get().invalidateSessionView()
       // v2.7：新会话没有清单 —— 不清会显示上一个会话的进度
       set({
         activeRootId: null,
@@ -184,19 +252,26 @@ export function dataActions(
     /** v2.2：进入旧会话 —— 载入完整消息流，后续发送追加到该会话尾部 */
     async openSession(rootId: string) {
       // v2.8：用户主动进了某个会话 = 已做出选择，收起续跑提示
-      await loadSessionView(rootId, null, { resumable: null })
+      return loadSessionView(rootId, null, { resumable: null })
     },
 
     // ————— v2.2：会话管理（历史列表右键菜单） —————
 
     /** 删除会话：若删的是当前活跃会话，同步清空当前视图 */
     async deleteSession(rootId: string) {
+      if (get().activeRootId === rootId && get().agentRunning) throw new Error('任务执行中不能删除此会话')
+      if (pendingRootId === rootId) get().invalidateSessionView()
       await window.api.session.delete(rootId)
+      if (pendingRootId === rootId) get().invalidateSessionView()
+      if (get().resumable?.some((s) => s.id === rootId)) {
+        set((s) => ({ resumable: s.resumable?.filter((m) => m.id !== rootId) ?? null }))
+      }
       if (get().activeRootId === rootId) {
         set({
           activeRootId: null,
           activeStartNodeId: null,
           messages: [],
+          streamingText: null,
           queueCount: 0,
           agentTodos: []
         })
@@ -224,12 +299,13 @@ export function dataActions(
     // ————— v2.8：断点续跑 —————
 
     async loadResumable() {
+      const seq = ++resumeSeq
       try {
         const list = await window.api.session.resumable()
-        set({ resumable: list })
+        if (seq === resumeSeq) set({ resumable: list })
       } catch {
         // 读失败按「没有可续跑的」处理：这只是启动提示，不该影响启动
-        set({ resumable: [] })
+        if (seq === resumeSeq) set({ resumable: [] })
       }
     },
 
@@ -254,6 +330,7 @@ export function dataActions(
     },
 
     dismissResume() {
+      resumeSeq++
       set({ resumable: null })
     },
 
@@ -265,7 +342,8 @@ export function dataActions(
         get().noteSystemMessage('任务执行中不能删除消息，请先中断或等待完成', 'info')
         return
       }
-      const bound = await resolveTreeBinding(get, msgId)
+      const bound = await resolveTreeBinding(msgId)
+      if (bound === undefined) return
       if (!bound) {
         get().noteSystemMessage(
           get().activeRootId
@@ -275,6 +353,7 @@ export function dataActions(
         )
         return
       }
+      if (!bound.current()) return
       const target = bound.nodes.find((n) => n.id === bound.nodeId)
       if (target?.parentId === null) {
         get().noteSystemMessage('首条指令是会话根节点，不能删除；如需清空请用工具栏的清空按钮', 'info')
@@ -282,11 +361,12 @@ export function dataActions(
       }
       try {
         await window.api.session.deleteNode(bound.rootId, bound.nodeId)
+        if (!bound.current()) return
         // 截断后视图以树为准重载 —— 被删分支连同其后的消息一起消失
         const nodes = await window.api.session.get(bound.rootId)
-        set({ messages: nodesToMessages(nodes) })
+        if (bound.current()) set({ messages: nodesToMessages(nodes), activeStartNodeId: null })
       } catch (e) {
-        get().noteSystemMessage(`删除消息失败：${errorText(e)}`)
+        if (bound.current()) get().noteSystemMessage(`删除消息失败：${errorText(e)}`)
       }
     },
 
@@ -296,16 +376,15 @@ export function dataActions(
      * - 对 assistant/thinking：锚点 = 最近的 user 祖先；截断锚点 + 后代（视图里指令
      *   会随重发再出现一次），然后 `send(原文)` —— 新回答从锚点的父节点开新分支。
      * - 对 user 指令本身：锚点就是它，语义 = 「这条指令重发一遍」。
-     * - 锚点是 root（第一条指令）：root 不能删，改传 `keepSelf` 只删后代（旧回答），
-     *   再重发。树里会多一条内容相同的 user 节点（历史回放里指令出现两次），
-     *   这是「树只追加 + 复用原指令」下最小的实现代价，只影响第一条指令。
+     * - 首条指令只清除后代，重用根节点，不重复追加 user 消息。
      */
     async regenerateMessage(msgId: string) {
       if (get().agentRunning) {
         get().noteSystemMessage('任务执行中不能重新生成，请先中断或等待完成', 'info')
         return
       }
-      const bound = await resolveTreeBinding(get, msgId)
+      const bound = await resolveTreeBinding(msgId)
+      if (bound === undefined) return
       if (!bound) {
         get().noteSystemMessage(
           get().activeRootId
@@ -315,6 +394,7 @@ export function dataActions(
         )
         return
       }
+      if (!bound.current()) return
       const anchor = nearestUserAncestor(bound.nodes, bound.nodeId)
       if (!anchor) {
         get().noteSystemMessage('找不到产生这条回答的指令节点，暂不能重新生成', 'info')
@@ -326,21 +406,23 @@ export function dataActions(
         return
       }
       try {
-        // 锚点是 root 时传 keepSelf：只删后代（旧回答），root 自身保留
-        await window.api.session.deleteNode(bound.rootId, anchor.id, anchor.parentId === null)
+        const reuseRoot = anchor.parentId === null
+        const { newTailId } = await window.api.session.deleteNode(bound.rootId, anchor.id, reuseRoot)
+        if (!bound.current()) return
+        const nodes = await window.api.session.get(bound.rootId)
+        if (!bound.current()) return
+        set({ messages: nodesToMessages(nodes), activeStartNodeId: reuseRoot ? null : newTailId })
+        await get().send(originalText, { regenerate: true, reuseRoot })
       } catch (e) {
-        get().noteSystemMessage(`重新生成失败（截断旧回答时出错）：${errorText(e)}`)
-        return
+        if (bound.current()) get().noteSystemMessage(`重新生成失败：${errorText(e)}`)
       }
-      // 视图先收敛到树现状，再走正常 send —— 用户气泡与回答都会重新出现
-      const nodes = await window.api.session.get(bound.rootId)
-      set({ messages: nodesToMessages(nodes) })
-      await get().send(originalText)
     },
 
     async setTheme(theme: 'dark' | 'light') {
+      const seq = ++themeSeq
       applyTheme(theme)
-      await get().updateSettings({ theme })
+      const result = await get().updateSettings({ theme })
+      if (!result.ok && seq === themeSeq) applyTheme(get().settings.theme)
     },
 
     /**
@@ -356,32 +438,46 @@ export function dataActions(
      * （`sanitizeStorageSettings` 会抛），而调用点大量写成 `void updateSettings(...)`，
      * 过去失败会退化成一条泛化的未处理 rejection。这里统一就地提示。
      */
-    async updateSettings(patch: Partial<Settings>) {
+    async updateSettings(patch: Partial<Settings>): ReturnType<AppState['updateSettings']> {
+      const seq = ++saveSeq
+      const before = settingsBroadcast
       try {
         const { settings, hasApiKey, configuredProfileIds } = await window.api.settings.set(patch)
-        // N64：只回写本 patch 涉及的顶层字段（合并口径见 storeUtil#mergeTouchedSettings）
+        // 主进程在返回 IPC 前广播最新快照。期间收到广播时，不再用旧响应覆盖它。
+        const touched = { ...patch }
+        for (const key of Object.keys(touched) as (keyof Settings)[]) {
+          if ((applied.get(key) ?? 0) > seq) delete touched[key]
+          else applied.set(key, seq)
+        }
+        const credentials = keyStatus(seq, hasApiKey, configuredProfileIds)
         set((s) => ({
-          settings: mergeTouchedSettings(s.settings, patch, settings),
-          hasApiKey,
-          configuredProfileIds
+          settings: before === settingsBroadcast && Object.keys(touched).length
+            ? mergeTouchedSettings(s.settings, touched, settings)
+            : s.settings,
+          ...credentials
         }))
+        return { ok: true }
       } catch (e) {
-        get().noteSystemMessage(`保存设置失败：${errorText(e)}`, 'error')
+        const error = `保存设置失败：${errorText(e)}`
+        get().noteSystemMessage(error, 'error')
+        return { ok: false, error }
       }
     },
 
     async setProfileKey(profileId: string, key: string) {
-      const { settings, hasApiKey, configuredProfileIds } = await window.api.settings.setApiKey(
+      const seq = ++saveSeq
+      const { hasApiKey, configuredProfileIds } = await window.api.settings.setApiKey(
         profileId,
         key
       )
-      set({ settings, hasApiKey, configuredProfileIds })
+      set(keyStatus(seq, hasApiKey, configuredProfileIds))
     },
 
     async clearTopology() {
       try {
+        const before = get().topology
         const t = await window.api.topology.clear()
-        set({ topology: t })
+        if (get().topology === before) set({ topology: t })
       } catch (e) {
         set((s) => ({
           messages: [...s.messages, systemNote(`清空拓扑失败：${errorText(e)}`)]
@@ -390,10 +486,14 @@ export function dataActions(
     },
 
     async refreshTopology() {
+      if (get().topologyRefreshing) return
       set({ topologyRefreshing: true })
       try {
+        const before = get().topology
         const t = await window.api.topology.refresh()
-        set({ topology: t })
+        if (get().topology === before) set({ topology: t })
+      } catch (e) {
+        get().noteSystemMessage(`刷新拓扑失败：${errorText(e)}`)
       } finally {
         set({ topologyRefreshing: false })
       }
@@ -408,15 +508,14 @@ export function dataActions(
       // R27：写盘失败不能静默 —— 节点会停在拖过去的位置，看起来"保存好了"，
       // 下次打开却回到原样。这里给可见反馈，并把拓扑刷回磁盘上的真实状态。
       try {
+        const before = get().topology
         const t = await window.api.topology.saveManual(input)
-        set({ topology: t })
+        // 广播已送达时，不用 IPC 回包重复重排画布。
+        if (get().topology === before) set({ topology: t })
+        return true
       } catch (e) {
-        set((s) => ({
-          messages: [...s.messages, systemNote(`拓扑保存失败：${errorText(e)}（已回退到磁盘上的版本）`)]
-        }))
-        await get()
-          .refreshTopology()
-          .catch(() => undefined)
+        await recoverTopology('保存', e)
+        return false
       }
     },
 
@@ -456,21 +555,18 @@ export function dataActions(
         y: Math.round(n.srcY as number),
         source: 'manual'
       }))
-      await get().saveManualTopology({ nodes, links: t.links.filter((l) => l.source === 'manual') })
-      get().noteSystemMessage(`已恢复 ${nodes.length} 台设备到 eNSP 工程里的原始摆布`, 'info')
+      const saved = await get().saveManualTopology({ nodes, links: [] })
+      if (saved) get().noteSystemMessage(`已恢复 ${nodes.length} 台设备到 eNSP 工程里的原始摆布`, 'info')
     },
 
     async removeTopology(input: { nodeIds?: string[]; linkKeys?: string[] }) {
       try {
+        const before = get().topology
         const t = await window.api.topology.remove(input)
-        set({ topology: t })
+        // 广播已送达时，不用 IPC 回包重复重排画布。
+        if (get().topology === before) set({ topology: t })
       } catch (e) {
-        set((s) => ({
-          messages: [...s.messages, systemNote(`拓扑删除失败：${errorText(e)}（已回退到磁盘上的版本）`)]
-        }))
-        await get()
-          .refreshTopology()
-          .catch(() => undefined)
+        await recoverTopology('删除', e)
       }
     },
 
@@ -480,10 +576,12 @@ export function dataActions(
         // 主进程什么都没做，此时点亮进度条等于谎报「正在解析」。
         // 故进度条的起点放在 `topologyImportFile` 的回调里：handler 一进入解析就推
         // `import-progress` 事件（见 ipc/topology.ts），渲染层据此置位。
+        const before = get().topology
         const r = await window.api.topology.importFile()
         if (r) {
-          set({ topology: r.topology })
-          await autoLayoutAfterImport(r.topology, get)
+          if (get().topology === before) set({ topology: r.topology })
+          if (get().topology.updatedAt !== r.topology.updatedAt) return r
+          await autoLayoutAfterImport(get().topology, get)
         } else {
           set({ topoLoading: null })
         }
@@ -507,10 +605,12 @@ export function dataActions(
         // 这条入口（发现面板里点某个 .topo / 拖入路径）没有文件选择框，
         // 点击即解析 —— 进度条就在此刻点亮。
         set({ topoLoading: { phase: 'read', ratio: 0, detail: '正在解析 eNSP 工程文件', startedAt: Date.now() } })
+        const before = get().topology
         const r = await window.api.topology.importPath(filePath)
         if (r) {
-          set({ topology: r.topology })
-          await autoLayoutAfterImport(r.topology, get)
+          if (get().topology === before) set({ topology: r.topology })
+          if (get().topology.updatedAt !== r.topology.updatedAt) return r
+          await autoLayoutAfterImport(get().topology, get)
         } else {
           set({ topoLoading: null })
         }
@@ -523,8 +623,10 @@ export function dataActions(
 
     async loadSkills() {
       try {
+        const before = get().skills
         const skills = await window.api.skill.list()
-        set({ skills })
+        // 列表请求期间可能收到更新广播，不用旧响应覆盖新勾选。
+        if (get().skills === before) set({ skills })
       } catch {
         /* 技能读取失败不阻塞主流程 */
       }
@@ -553,13 +655,10 @@ export function dataActions(
     },
 
     async toggleSkill(id: string, enabled: boolean) {
-      // 以「当前已启用集合」为基线增删，而不是全量技能 id ——
-      // 主进程 setEnabled 是整表替换，传全量会把已停用的技能一起重新启用。
-      const next = new Set(get().skills.filter((s) => s.enabled).map((s) => s.id))
-      if (enabled) next.add(id)
-      else next.delete(id)
-      await window.api.skill.setEnabled([...next])
-      await get().loadSkills()
+      const seq = ++skillToggleSeq
+      const before = get().skills
+      const skills = await window.api.skill.setOneEnabled(id, enabled)
+      if (seq === skillToggleSeq && get().skills === before) set({ skills })
     },
 
     async importSkillFiles() {
@@ -620,24 +719,22 @@ async function autoLayoutAfterImport(t: Topology, get: SliceGet): Promise<void> 
   set({ phase: 'layout', ratio: 0, detail: `正在重排 ${t.nodes.length} 台设备`, startedAt })
   // 让出一次事件循环：进度条得先画到屏幕上，否则后面这段同步计算会把「布局中」
   // 和计算结果憋在同一个帧里一起提交 —— 用户看不到任何中间态，进度条等于白做。
-  await nextFrame()
-  const pos = computeAutoLayout(t.nodes, t.links, { sourcePos: sourcePosOf(t.nodes) })
-  const nodes: TopologyNode[] = t.nodes.map((n) => {
-    const p = pos.get(n.id)
-    return {
-      id: n.id,
-      name: n.name,
-      role: n.role,
-      ...(n.model ? { model: n.model } : {}),
-      ...(p ? { x: Math.round(p.x), y: Math.round(p.y) } : {}),
-      source: 'manual'
-    }
-  })
-  set({ phase: 'route', ratio: 0.2, detail: '正在保存布局并计算连线', startedAt })
+  const progress = get().topoLoading
   try {
-    await get().saveManualTopology({ nodes, links: t.links.filter((l) => l.source === 'manual') })
-  } catch {
-    /* 重排失败不阻断导入 */
+    const [{ autoLayoutNodes }] = await Promise.all([import('@/features/topology/autoLayout'), nextFrame()])
+    // 动态加载期间用户可能已导入另一个工程，不能把旧图的位置写入新图。
+    if (get().topoLoading !== progress) return
+    if (get().topology !== t) {
+      set(null)
+      return
+    }
+    const nodes = autoLayoutNodes(t.nodes, t.links)
+    set({ phase: 'route', ratio: 0.2, detail: '正在保存布局并计算连线', startedAt })
+    const saving = get().topoLoading
+    await get().saveManualTopology({ nodes, links: [] })
+    if (get().topoLoading !== saving) return
+  } catch (e) {
+    get().noteSystemMessage(`自动布局失败，已保留导入的拓扑：${errorText(e)}`)
   }
   // 收尾交给画布首帧（见 TopologyCanvas 的收尾 effect）：最后一跳由它推进并关闭，
   // 这里不再写终态，避免出现「进度条已消失、图还没出来」的空窗。
@@ -653,12 +750,12 @@ function nextFrame(): Promise<void> {
   })
 }
 
-function ensureSubscribed(set: SliceSet, get: SliceGet): void {
+function ensureSubscribed(set: SliceSet, get: SliceGet, onSettings: (settings: Settings) => void): void {
   if (subscribed) return
   subscribed = true
   window.api.on<ScanProgress>(EVENT.scanProgress, (p) => {
-    set({ scanProgress: p, scanning: !p.done })
-    if (p.done) void get().refreshDevices()
+    // 最后一次进度发生在主进程登记设备之前，等 scan() 返回后再统一拉取列表。
+    set({ scanProgress: p })
   })
   window.api.on<import('@shared/types').Device>(EVENT.deviceStateChanged, (d) => {
     set((s) => {
@@ -666,10 +763,9 @@ function ensureSubscribed(set: SliceSet, get: SliceGet): void {
       const next = [...s.devices]
       if (idx >= 0) next[idx] = d
       else next.push(d)
-      return {
-        devices: sortDevices(next),
-        connectedIds: next.filter((x) => x.connected).map((x) => x.id)
-      }
+      if (idx >= 0 && s.devices[idx]?.connected === d.connected) return { devices: next }
+      const devices = sortDevices(next)
+      return { devices, connectedIds: devices.filter((x) => x.connected).map((x) => x.id) }
     })
   })
   window.api.on<import('@shared/api').AgentEventPayload>(EVENT.agentEvent, (p) => get().applyAgentEvent(p))
@@ -702,5 +798,5 @@ function ensureSubscribed(set: SliceSet, get: SliceGet): void {
   // D9：主进程任何来源的设置变更都广播到这里，界面 state 保持与主进程一致。
   // 旧实现只靠「自己发起 updateSettings 的返回值」刷新，别处（Wireshark 挂载、
   // 数据目录切换）改的设置既不可见、又会被同窗口的旧闭包写回抹掉。
-  window.api.on<Settings>(EVENT.settingsUpdated, (s) => set({ settings: s }))
+  window.api.on<Settings>(EVENT.settingsUpdated, onSettings)
 }

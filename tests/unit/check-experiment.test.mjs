@@ -14,6 +14,7 @@ import {
   commandsForCheck,
   checkInputError,
   isTolerablePingFailure,
+  verifyPing, verifyRoute, verifyNat, verifyDhcp, verifyConnectivity,
   evaluateCheck,
   describeCheck,
   checkExperiment
@@ -208,6 +209,94 @@ test('evaluateCheck · config：命中子串 → pass；空 → fail；缺 conta
 
 // ———————————————————————— describeCheck ————————————————————————
 
+test('配置检查必须命中原始子串，接口不能以前缀误认，缩写与长名等价', () => {
+  const cfg = { kind: 'config', deviceId: 'd', contains: '10.0.0.1' }
+  for (const text of ['Info: found 10.0.0.1', 'ip address 10x0x0x1', 'vlan batch 10']) {
+    assert.equal(evaluateCheck(cfg, [text]).status, 'fail')
+  }
+  const hit = evaluateCheck(cfg, ['Info: search\n ip address 10.0.0.1 24'])
+  assert.equal(hit.evidence, 'ip address 10.0.0.1 24')
+  const iface = { kind: 'interface', deviceId: 'd', iface: 'GE0/0/1' }
+  assert.equal(evaluateCheck(iface, ['GE0/0/10 up up']).status, 'fail')
+  assert.equal(evaluateCheck(iface, ['GE0/0/1.1 up up']).status, 'fail')
+  assert.equal(evaluateCheck(iface, ['GigabitEthernet0/0/1 up up']).status, 'pass')
+  assert.equal(evaluateCheck({ ...iface, iface: '0/0/1' }, ['GE0/0/1 up up\nEth0/0/1 down down']).status, 'error')
+})
+
+test('验收使用完整表格，超出早期展示条数的路由、邻居、ARP、地址池仍可命中', async () => {
+  const rows = (n, line) => Array.from({ length: n }, (_, i) => line(i)).join('\n')
+  const routes = ['0.0.0.0/0 UNR 0 0 D 0.0.0.0 NULL0',
+    rows(205, (i) => `10.0.${i}.0/24 Direct 0 0 D 10.1.1.1 GE0/0/0`),
+    '192.168.10.0/24 OSPF 10 0 D 10.0.0.1 GE0/0/1'].join('\n')
+  const route = { kind: 'route', deviceId: 'd', target: '192.168.10.99' }
+  const matched = evaluateCheck(route, [routes])
+  assert.equal(matched.status, 'pass')
+  assert.match(matched.evidence, /192\.168\.10\.0\/24/)
+  const res = await verifyRoute.handler({ deviceId: 'd', destination: route.target }, fakeCtx({ 'display ip routing-table': routes }))
+  assert.equal(res.data.bestMatch.network, '192.168.10.0/24')
+  const arp = rows(210, (i) => `192.168.1.${i} 0011-2233-4455 D GE0/0/1`)
+  assert.equal(evaluateCheck({ kind: 'arp', ip: '192.168.1.209' }, [arp]).status, 'pass')
+  const peers = rows(70, (i) => `0.0.0.0 GE0/0/${i} 10.0.0.${i} Full`)
+  assert.equal(evaluateCheck({ kind: 'ospf', target: 'GigabitEthernet0/0/69' }, [peers]).status, 'pass')
+  const pools = rows(14, (i) => `Pool name : p${i}\nUsed addresses : 1`)
+  assert.equal(evaluateCheck({ kind: 'dhcp', pool: 'p13' }, [pools]).status, 'pass')
+})
+
+test('乙太聚合组 0 和多组回显按指定编号判断，无法自洽的 ping 统计记为无法判定', () => {
+  const base = { kind: 'eth_trunk', deviceId: 'd', trunkId: 0 }
+  const trunk = "Eth-Trunk1's state information is:\nOperate status: up\nEth-Trunk0's state information is:\nOperate status: down"
+  assert.deepEqual(commandsForCheck(base), ['display eth-trunk 0'])
+  assert.equal(evaluateCheck(base, [trunk]).status, 'fail')
+  assert.equal(evaluateCheck({ ...base, trunkId: 1 }, [trunk]).status, 'pass')
+  const ping = { kind: 'ping', deviceId: 'd', target: '10.0.0.1' }
+  assert.equal(evaluateCheck(ping, ['3 packet(s) transmitted\n3 packet(s) received\n0.00% packet loss']).status, 'pass')
+  assert.equal(evaluateCheck(ping, ['3 packet(s) transmitted, 9 packet(s) received, 0% packet loss']).status, 'error')
+})
+
+test('验收跨设备按设置并发，同设备复用成功表格，按清单顺序返回且不跨任务缓存', async () => {
+  const calls = []
+  const first = Promise.withResolvers()
+  const session = (id) => ({ exec: async (cmd) => {
+    calls.push([id, cmd])
+    if (id === 'a') await first.promise
+    return { ok: true, clean: 'GE0/0/1 up up\nGE0/0/2 down down', settled: 'prompt' }
+  } })
+  const sessions = { a: session('a'), b: session('b') }
+  const ctx = { settings: { concurrency: { maxParallel: 2 } }, sessions: { get: (id) => sessions[id] } }
+  const checks = ['a', 'b', 'a'].map((deviceId, i) => ({ kind: 'interface', deviceId, label: '项' + i, iface: 'GE0/0/' + (i === 2 ? 2 : 1) }))
+  const running = checkExperiment.handler({ checks }, ctx)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(calls.map(([id]) => id), ['a', 'b'])
+  first.resolve()
+  const result = await running
+  assert.equal(calls.length, 2)
+  assert.deepEqual(result.data.items.map((x) => x.label), ['项0', '项1', '项2'])
+  assert.deepEqual(result.data.items.map((x) => x.status), ['pass', 'pass', 'fail'])
+  await checkExperiment.handler({ checks }, ctx)
+  assert.equal(calls.length, 4)
+})
+
+test('验收预检拒绝未知项目、错误字段类型和无效地址，单设备异常不丢整份报告', async () => {
+  let calls = 0
+  const ctx = { sessions: { get: (id) => ({ exec: async () => {
+    calls++
+    if (id === 'b') throw new Error('设备已断开')
+    return { ok: true, clean: 'GE0/0/1 up up', settled: 'prompt' }
+  } }) } }
+  const good = { kind: 'interface', iface: 'GE0/0/1', deviceId: 'a' }
+  for (const invalid of [
+    { kind: 'other' }, { kind: 'arp', ip: '256.1.0.1' }, { kind: 'route', target: '10.1.0.1/35' },
+    { kind: 'eth_trunk', trunkId: '1' }, { kind: 'config', contains: 1 }, { kind: 'ping', target: [] }
+  ]) {
+    const result = await checkExperiment.handler({ checks: [good, { ...invalid, deviceId: 'b' }] }, ctx)
+    assert.equal(result.error?.code, 'BAD_PARAM')
+  }
+  assert.equal(calls, 0)
+  const result = await checkExperiment.handler({ checks: [good, { ...good, deviceId: 'b' }] }, ctx)
+  assert.deepEqual(result.data.items.map((i) => i.status), ['pass', 'error'])
+  assert.equal(result.data.allPassed, false)
+})
+
 test('describeCheck：为每类生成可读目标描述', () => {
   assert.equal(describeCheck({ kind: 'ping', deviceId: 'd', target: '10.0.0.2' }), 'd ping 10.0.0.2 可达')
   assert.match(describeCheck({ kind: 'ospf', deviceId: 'd' }), /Full/)
@@ -322,6 +411,40 @@ test('N12 check_experiment：checks 里的非对象条目也按 BAD_PARAM 拒绝
 })
 
 // ———————————————————————— N26：ping 容忍规则单一事实源 ————————————————————————
+
+test('路由、NAT 和 DHCP 查询失败保留错误，不误判未配置，也不再发后续查询', async () => {
+  for (const [tool, args] of [[verifyRoute, { deviceId: 'd' }], [verifyNat, { deviceId: 'd' }], [verifyDhcp, { server: 'd' }]]) {
+    let calls = 0
+    const session = { exec: async () => { calls++; return { ok: true, truncated: true, clean: '', raw: '' } } }
+    const result = await tool.handler(args, { sessions: { get: () => session } })
+    assert.equal(result.error?.code, 'TRUNCATED')
+    assert.equal(calls, 1)
+  }
+})
+
+test('截断的 ping 统计无法证明可达，验收和单独验证使用相同判据', async () => {
+  const clean = '3 packet(s) transmitted, 3 packet(s) received, 0.0% packet loss'
+  const ctx = { sessions: { get: () => ({ exec: async () => ({ ok: true, truncated: true, clean, raw: clean }) }) } }
+  const target = '10.0.0.2'
+  const ping = await verifyPing.handler({ from: 'd', target }, ctx)
+  assert.equal(ping.error?.code, 'TRUNCATED')
+  const result = await checkExperiment.handler({ checks: [{ kind: 'ping', deviceId: 'd', target }] }, ctx)
+  assert.equal(result.data.errors, 1)
+  assert.equal(result.data.allPassed, false)
+})
+
+test('多设备验证保留离线目标，同台设备去重，停止时不能误判全部在线', async () => {
+  let calls = 0
+  const session = { id: 'a', name: 'a', exec: async () => { calls++; return { ok: true, clean: 'GE0/0/0 up up' } } }
+  const ctx = { settings: {}, sessions: { get: (id) => id === 'a' ? session : undefined } }
+  const args = { deviceIds: ['a', 'b', 'a'] }
+  const result = await verifyConnectivity.handler(args, ctx)
+  assert.deepEqual(result.data.devices.map((d) => d.verdict), ['up', 'error'])
+  assert.equal(result.data.allUp, false)
+  const stopped = await verifyConnectivity.handler(args, { ...ctx, signal: AbortSignal.abort() })
+  assert.equal(stopped.error?.code, 'ABORTED')
+  assert.equal(calls, 1)
+})
 
 test('N26 isTolerablePingFailure：失败但回显含统计行 → 可用；否则不可用', () => {
   assert.equal(isTolerablePingFailure({ clean: '3 packet(s) transmitted, 0 packet(s) received' }), true)

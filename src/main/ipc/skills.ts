@@ -2,7 +2,6 @@ import { INVOKE } from '@shared/channels'
 import { activeProfile } from '@shared/profiles'
 import { ipcMain } from 'electron'
 import { showOpenDialogSafe } from './dialogs'
-import { walkMarkdown } from '../skills/store'
 import {
   buildTroubleshootTranscript,
   findTroubleshootEpisodes,
@@ -54,7 +53,7 @@ export function registerSkillsIpc(services: Services, getWindow: () => BrowserWi
       return services.skills.save({
         ...(args?.id ? { id: args.id } : {}),
         ...(toStr(args?.name) ? { name: toStr(args.name) } : {}),
-        ...(toStr(args?.description) ? { description: toStr(args.description) } : {}),
+        ...(typeof args?.description === 'string' ? { description: args.description } : {}),
         ...(scope !== undefined ? { scope } : {}),
         content
       })
@@ -66,12 +65,13 @@ export function registerSkillsIpc(services: Services, getWindow: () => BrowserWi
     return services.skills.remove(id)
   })
 
-  // 整体替换启用集合（渲染层勾选后整表提交）
-  ipcMain.handle(INVOKE.skillSetEnabled, async (_e, args: { ids?: unknown }) => {
-    const ids = Array.isArray(args?.ids)
-      ? args.ids.filter((v): v is string => typeof v === 'string')
-      : []
-    return services.skills.setEnabled(ids)
+  // 单次勾选只更新一个技能，整表入口保留给批量设置。
+  ipcMain.handle(INVOKE.skillSetEnabled, async (_e, args: { ids?: unknown; id?: unknown; enabled?: unknown }) => {
+    if (typeof args?.id === 'string' && typeof args.enabled === 'boolean') {
+      return services.skills.setOneEnabled(args.id, args.enabled)
+    }
+    if (!Array.isArray(args?.ids) || args.ids.some(id => typeof id !== 'string')) throw new Error('无效的技能启用列表')
+    return services.skills.setEnabled(args.ids)
   })
 
   // 弹系统文件多选框导入 .md 技能
@@ -95,7 +95,7 @@ export function registerSkillsIpc(services: Services, getWindow: () => BrowserWi
     })
     if (result.canceled || !result.filePaths[0]) return null
     // 目录导入：递归收集 .md 后再走导入（与「选文件」共用同一条导入语义）
-    return services.skills.importFromPaths(walkMarkdown(result.filePaths[0]))
+    return services.skills.importFromPaths([result.filePaths[0]])
   })
 
   // 按路径导入单个技能（与 import-path 同款的 UI 自由入口，校验在主进程）

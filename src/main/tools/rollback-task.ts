@@ -76,6 +76,7 @@ export const rollbackTask: ToolSpec<{
     }
 
     // 批次级闸门：一次批准覆盖全部设备
+    if (ctx.signal?.aborted) return fail('ABORTED', '整体回滚已停止', { ms: Date.now() - t0 })
     const approved = await ctx.requestGate({
       toolName: 'rollback_task',
       args,
@@ -83,6 +84,7 @@ export const rollbackTask: ToolSpec<{
       consequence:
         '将撤销这些设备自各自快照以来的全部配置变更（含期间的手工改动），一次性回到变更前现场。'
     })
+    if (ctx.signal?.aborted) return fail('ABORTED', '整体回滚已停止', { ms: Date.now() - t0 })
     if (!approved) {
       return fail(
         'GATE_REJECTED',
@@ -102,6 +104,7 @@ export const rollbackTask: ToolSpec<{
       error?: { code: string; message: string }
     }> = []
     for (const t of targets) {
+      if (ctx.signal?.aborted) break
       const r = await restoreSnapshot.handler(
         { deviceId: t.deviceId, snapshotId: t.snapshotId, reason },
         innerCtx
@@ -122,6 +125,14 @@ export const rollbackTask: ToolSpec<{
     const succeeded = results.filter((r) => r.ok).length
     const failed = results.filter((r) => !r.ok)
     const meta = { ms: Date.now() - t0 }
+    if (ctx.signal?.aborted) {
+      return {
+        ok: false, error: { code: 'ABORTED', message: '整体回滚已停止，请复核各台设备的实际结果' },
+        data: { total: targets.length, succeeded, failed: failed.length, results,
+          skipped: targets.slice(results.length).map((t) => t.deviceId) } as never,
+        meta
+      }
+    }
     if (failed.length) {
       return {
         ok: false,

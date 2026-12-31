@@ -226,7 +226,8 @@ export function explainVrpError(
   code: string | undefined,
   command?: string
 ): VrpErrorExplanation | null {
-  const guide = code ? VRP_ERROR_GUIDE[code as ErrorCode] : undefined
+  const guide = code && Object.prototype.hasOwnProperty.call(VRP_ERROR_GUIDE, code)
+    ? VRP_ERROR_GUIDE[code as ErrorCode] : undefined
   if (!guide) return null
   const lines = [
     `命令${command ? `「${command}」` : ''}被设备拒绝：${guide.meaning}`,
@@ -570,20 +571,21 @@ export function preflightCommands(
       .filter((v): v is string => !!v)
   )]
   if (vlanifIds.length) {
-    const created = new Set<number>()
+    // 只核对本批命令引用的 VLAN，不按输入上界展开。兼容同一行多个范围和单个编号。
+    const ranges: Array<[number, number]> = []
     for (const l of lines) {
       const batch = /^vlan\s+batch\s+(.+)$/i.exec(l)
       if (batch) {
-        for (const tok of batch[1]!.split(/\s+/)) {
-          if (/^\d+$/.test(tok)) created.add(Number(tok))
+        for (const match of batch[1]!.matchAll(/(?:^|\s)(\d+)(?:\s+to\s+(\d+))?(?=\s|$)/gi)) {
+          const start = Number(match[1])
+          const end = Number(match[2] ?? match[1])
+          if (start >= 1 && start <= end && end <= MAX_VLAN_ID) ranges.push([start, end])
         }
-        const rng = /^(\d+)\s+to\s+(\d+)$/i.exec(batch[1]!.trim())
-        if (rng) for (let v = Number(rng[1]); v <= Number(rng[2]); v++) created.add(v)
       }
       const single = /^vlan\s+(\d+)$/i.exec(l)
-      if (single) created.add(Number(single[1]))
+      if (single) ranges.push([Number(single[1]), Number(single[1])])
     }
-    const missing = vlanifIds.filter((v) => !created.has(Number(v)))
+    const missing = vlanifIds.filter(v => !ranges.some(([start, end]) => start <= Number(v) && Number(v) <= end))
     if (missing.length) {
       out.push({
         level: 'info',

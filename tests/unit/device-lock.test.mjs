@@ -31,6 +31,19 @@ function newManager() {
   return { sm, dir }
 }
 
+test('断开后同名工具再次持锁，旧事务的 finally 不得释放新锁', async (t) => {
+  const { sm, dir } = newManager()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const wait = Promise.withResolvers()
+  const ctx = { sessions: sm }
+  const first = withDeviceLock('apply_config', () => wait.promise)({ deviceId: 'd' }, ctx)
+  sm.disconnect('d')
+  assert.equal(sm.tryAcquireDevice('d', 'apply_config'), true)
+  wait.resolve({ ok: true })
+  await first
+  assert.equal(sm.deviceLockHolder('d')?.owner, 'apply_config')
+})
+
 test('D6：SessionManager 锁原语 —— 互斥 / 不重入 / 非持有者不能释放', () => {
   const { sm, dir } = newManager()
   try {

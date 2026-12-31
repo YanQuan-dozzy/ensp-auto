@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
   ReactRuntime,
+  Type,
   DEFAULT_SETTINGS,
   CUSTOM_PROMPT_HEADING,
   activeProfile
@@ -98,6 +99,136 @@ async function runOnce(settings) {
   }
   return { requests, events }
 }
+
+function testRuntime(stream, tools = []) {
+  const settings = settingsWith({})
+  settings.retry = { enabled: true, maxRetries: 1, baseDelayMs: 0 }
+  settings.concurrency = { maxParallel: 2 }
+  return new ReactRuntime({ ...depsFor(settings), tools }, {
+    apiKey: 'stub',
+    buildLlm: async (cfg) => {
+      const handle = await stubLlm([])(cfg)
+      return { ...handle, models: { ...handle.models, stream, streamSimple: stream } }
+    }
+  })
+}
+
+const runInput = (controller) => ({ sessionId: 'stub', text: '执行任务', signal: controller.signal })
+const reply = (events, result = async () => ({ role: 'assistant', content: [], stopReason: 'stop' })) => ({
+  async *[Symbol.asyncIterator]() { yield* events },
+  result
+})
+
+test('预先停止不初始化模型，等待最终消息期间停止也不阻塞，迟到异常不触发重试', { timeout: 3000 }, async () => {
+  const controller = new AbortController()
+  controller.abort()
+  let builds = 0
+  const early = new ReactRuntime(depsFor(settingsWith({})), {
+    apiKey: 'stub',
+    buildLlm: async () => { builds++; throw new Error('不应初始化') }
+  })
+  const cancelled = await Array.fromAsync(early.run(runInput(controller)))
+  assert.equal(builds, 0)
+  assert.equal(cancelled.at(-1).reason, 'aborted')
+
+  const started = Promise.withResolvers()
+  const final = Promise.withResolvers()
+  const running = new AbortController()
+  const runtime = testRuntime(() => reply([{ type: 'done' }], () => {
+    started.resolve()
+    return final.promise
+  }))
+  const events = Array.fromAsync(runtime.run(runInput(running)))
+  await started.promise
+  running.abort()
+  assert.equal((await events).at(-1).reason, 'aborted')
+  final.reject(new Error('503 Service Unavailable'))
+  await new Promise((resolve) => setImmediate(resolve))
+})
+
+test('停止忽略取消信号的模型，晚到的正文不能重启任务', { timeout: 3000 }, async () => {
+  const controller = new AbortController()
+  const waiting = Promise.withResolvers()
+  const late = Promise.withResolvers()
+  const runtime = testRuntime(() => ({
+    async *[Symbol.asyncIterator]() {
+      waiting.resolve()
+      await late.promise
+      yield { type: 'text_delta', delta: '迟到的输出' }
+      yield { type: 'done' }
+    }
+  }))
+  const run = Array.fromAsync(runtime.run(runInput(controller)))
+  await waiting.promise
+  controller.abort()
+  const events = await run
+  late.resolve()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.deepEqual(events.filter((e) => e.type === 'done').map((e) => e.reason), ['aborted'])
+  assert.ok(!events.some((e) => ['text', 'error', 'usage', 'retry'].includes(e.type)))
+})
+
+test('获取最终消息失败也可重试，撤回同次交错输出的正文，不执行失败尝试的工具', async () => {
+  let attempts = 0
+  const runtime = testRuntime(() => ++attempts === 1
+    ? reply([
+      { type: 'text_delta', delta: '错误' },
+      { type: 'thinking_delta', delta: '仅第一次' },
+      { type: 'thinking_end' },
+      { type: 'text_delta', delta: '结论' },
+      { type: 'toolcall_end', toolCall: { id: 'x', name: 'stub', arguments: {} } },
+      { type: 'done' }
+    ], async () => { throw new Error('503 Service Unavailable') })
+    : reply([{ type: 'text_delta', delta: '成功' }, { type: 'done' }]))
+  const events = await Array.fromAsync(runtime.run(runInput(new AbortController())))
+  assert.equal(attempts, 2)
+  assert.deepEqual(events.filter((e) => e.type === 'discard_partial'), [{ type: 'discard_partial', chars: 4 }])
+  assert.ok(!events.some((e) => e.type === 'tool_start' || e.type === 'thinking'))
+  assert.equal(events.at(-1).reason, 'completed')
+})
+
+const toolCall = (id) => ({ type: 'toolcall_end', toolCall: { id, name: 'stub', arguments: { deviceId: id } } })
+const stubTool = (risk, handler) => ({
+  name: 'stub', description: '本地测试', risk, handler, scope: 'device', concurrencySafe: risk === 'read',
+  schema: Type.Object({ deviceId: Type.String() }), summarize: () => '测试'
+})
+
+test('批准和停止同时到达，代理不再执行已批准的工具', async () => {
+  const controller = new AbortController()
+  let calls = 0
+  const runtime = testRuntime(() => reply([toolCall('a'), { type: 'done' }]), [
+    stubTool('danger', async () => { calls++; return { ok: true, meta: { ms: 0 } } })
+  ])
+  const events = []
+  for await (const ev of runtime.run(runInput(controller))) {
+    events.push(ev)
+    if (ev.type === 'gate_request') {
+      runtime.resolveGate(ev.gateId, 'approve')
+      controller.abort()
+    }
+  }
+  assert.equal(calls, 0)
+  assert.equal(events.find((e) => e.type === 'tool_end')?.errorCode, 'ABORTED')
+  assert.equal(events.at(-1).reason, 'aborted')
+})
+
+test('并行批次停止后，尚未调度的工具也各收到一次结束事件', async () => {
+  const controller = new AbortController()
+  const calls = []
+  const runtime = testRuntime(() => reply([toolCall('a'), toolCall('b'), toolCall('c'), { type: 'done' }]), [
+    stubTool('read', async ({ deviceId }) => {
+      calls.push(deviceId)
+      controller.abort()
+      return { ok: true, meta: { ms: 0 } }
+    })
+  ])
+  const events = await Array.fromAsync(runtime.run(runInput(controller)))
+  assert.deepEqual(calls, ['a'])
+  const ends = events.filter((e) => e.type === 'tool_end')
+  assert.deepEqual(ends.map((e) => e.callId).sort(), ['a', 'b', 'c'])
+  assert.ok(ends.filter((e) => e.callId !== 'a').every((e) => e.errorCode === 'ABORTED'))
+  assert.equal(events.at(-1).reason, 'aborted')
+})
 
 // ———————————————————— T2.1 自定义指令必须真的进 system prompt（R53） ————————————————————
 

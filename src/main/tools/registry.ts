@@ -275,14 +275,15 @@ export function failFromCommand(
 export function acquireDeviceLock(
   ctx: Pick<ToolContext, 'sessions'>,
   deviceId: string,
-  owner: string
+  owner: string,
+  token?: symbol
 ): ToolResult | null {
   const sessions = ctx.sessions as SessionManager | undefined
   // 防御：只有真实 SessionManager 带锁 API。生产路径的 ctx 恒来自 agentDeps（真
   // SessionManager）；测试里的极简 fake session 刻意不实现锁，跳过即可 ——
   // 锁本身的互斥/超时/释放语义由 device-lock.test.mjs 用真实例覆盖。
   if (!sessions || typeof sessions.tryAcquireDevice !== 'function') return null
-  if (sessions.tryAcquireDevice(deviceId, owner)) return null
+  if (sessions.tryAcquireDevice(deviceId, owner, token)) return null
   const held = sessions.deviceLockHolder(deviceId)
   const heldSec = held ? Math.round(held.heldMs / 1000) : 0
   return fail(
@@ -297,11 +298,12 @@ export function acquireDeviceLock(
 export function releaseDeviceLock(
   ctx: Pick<ToolContext, 'sessions'>,
   deviceId: string,
-  owner: string
+  owner: string,
+  token?: symbol
 ): void {
   const sessions = ctx.sessions as SessionManager | undefined
   if (sessions && typeof sessions.releaseDevice === 'function') {
-    sessions.releaseDevice(deviceId, owner)
+    sessions.releaseDevice(deviceId, owner, token)
   }
 }
 
@@ -322,12 +324,14 @@ export function withDeviceLock<A extends { deviceId?: unknown }>(
   return async (args, ctx) => {
     const deviceId = typeof args?.deviceId === 'string' && args.deviceId ? args.deviceId : ''
     if (!deviceId) return handler(args, ctx)
-    const busy = acquireDeviceLock(ctx, deviceId, owner)
+    // 重连或锁超时后，同名工具可能再次持锁。旧调用的 finally 只能释放自己的锁。
+    const token = Symbol(owner)
+    const busy = acquireDeviceLock(ctx, deviceId, owner, token)
     if (busy) return busy
     try {
       return await handler(args, ctx)
     } finally {
-      releaseDeviceLock(ctx, deviceId, owner)
+      releaseDeviceLock(ctx, deviceId, owner, token)
     }
   }
 }

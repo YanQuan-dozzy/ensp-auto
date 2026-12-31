@@ -109,6 +109,7 @@ export function detectEncodingDetailed(rawBuf: Buffer): EncodingVerdict {
   // 此时严格 UTF-8 校验必然失败 → 误锁 GBK，之后所有中文都成乱码。
   // 判定用的样本先切掉尾部不完整序列，等下一片到了自然能通过校验。
   const buf = trimIncompleteTail(rawBuf)
+  if (buf.length < rawBuf.length && isAscii(buf)) return { encoding: 'utf8', confident: false }
 
   if (isValidUtf8(buf)) {
     const text = utf8Loose.decode(buf)

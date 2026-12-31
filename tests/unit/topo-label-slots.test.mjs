@@ -182,6 +182,25 @@ test('sanitizePortOffsets：条目数超上限的部分被截断（脏数据不�
   assert.equal(out.from.length, MAX_PORT_OFFSET_ITEMS)
 })
 
+test('重导入对调链路方向时，保留手动偏移和与之对应的端口方向', () => {
+  const file = {
+    ...emptyTopology(),
+    links: [{ id: 'l1', from: 'B', to: 'A', label: 'GE0/0/2 ↔ GE0/0/1', lineKey: 'GE0/0/2->GE0/0/1', source: 'file' }]
+  }
+  const portOffsets = { from: [{ x: 12, y: -20 }] }
+  for (const lineKey of ['GE0/0/1->GE0/0/2', undefined]) {
+    const merged = mergeLayers(file, emptyTopology(), {
+      nodes: [], links: [{ id: 'l1', from: 'A', to: 'B', lineKey, source: 'manual', portOffsets }]
+    })
+    assert.equal(merged.links.length, 1)
+    const [link] = merged.links
+    assert.equal(link.from, 'A')
+    assert.equal(link.lineKey, 'GE0/0/1->GE0/0/2')
+    assert.equal(link.label, 'GE0/0/1 ↔ GE0/0/2')
+    assert.deepEqual(link.portOffsets, portOffsets)
+  }
+})
+
 test('mergeLayers：手动层只带 portOffsets 的条目 → 偏移生效，file 的端口标注保留', () => {
   const file = {
     nodes: [],

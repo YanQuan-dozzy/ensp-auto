@@ -307,7 +307,12 @@ function scriptedLlm(requests, opts = {}) {
     // 主请求的事件队列：工具轮必须先 toolcall_end 再 done ——
     // 少了 done 这一条，运行时认为「一个事件都没收到」直接判失败。
     const queue = isSummary
-      ? [{ type: 'text_delta', delta: summaryText }]
+      ? [
+          { type: 'text_delta', delta: summaryText },
+          ...(opts.summaryInterrupted ? [] : opts.summaryError
+            ? [{ type: 'error', error: { stopReason: 'error', errorMessage: '摘要中断' } }]
+            : [{ type: 'done' }])
+        ]
       : idx <= toolRounds
         ? [
             {
@@ -581,6 +586,20 @@ test('★ 摘要失败必须静默降级到本地修剪，不能把任务带下�
     !compacts.some((e) => e.mode === 'summary' && e.summary),
     '失败的摘要不能产出摘要结果事件'
   )
+})
+
+test('摘要已返回部分文字但收到错误或缺少完成事件，不将残缺摘要传给主模型', async () => {
+  for (const mode of ['summaryInterrupted', 'summaryError']) {
+    const requests = []
+    const events = await drive(settingsWith({ compaction: SINGLE_TASK_COMPACTION }), {
+      tools: [bigEchoTool()], requests, stub: { toolRounds: 3, summaryText: '残缺摘要', [mode]: true }
+    })
+    assert.ok(requests.some((r) => r.isSummary))
+    assert.ok(events.some((e) => e.type === 'compact' && e.mode === 'trim'))
+    assert.ok(!events.some((e) => e.type === 'compact' && e.summary))
+    assert.ok(!requests.some((r) => !r.isSummary && JSON.stringify(r.messages).includes('残缺摘要')))
+    assert.equal(events.at(-1).reason, 'completed')
+  }
 })
 
 test('★ 转录与界面分离：被摘要掉的原文只影响给模型那一份，界面上的 tool_end 仍是完整回显', async () => {

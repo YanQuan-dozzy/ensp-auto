@@ -7,6 +7,8 @@
  * - 无 frontmatter 时退化为「文件名作名称 + 首个标题/首行作描述」
  */
 
+import { safeFileName } from '@shared/naming'
+
 export interface ParsedSkillMeta {
   name: string
   description: string
@@ -16,7 +18,19 @@ export interface ParsedSkillMeta {
   body: string
 }
 
-const FRONTMATTER_RE = /^\uFEFF?---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/
+const FRONTMATTER_RE = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)([\s\S]*)$/
+
+function scalar(value: string): string {
+  if (value.startsWith('"') && value.endsWith('"')) {
+    // 老文件的 Windows 目录可能含未转义的反斜杠（如 D:\network）。
+    if (!/^"[a-z]:\\(?!\\)/i.test(value)) {
+      try { return JSON.parse(value) as string } catch { /* 兼容手写的引号 */ }
+    }
+    return value.slice(1, -1).replace(/\\"/g, '"')
+  }
+  if (value.startsWith("'") && value.endsWith("'")) return value.slice(1, -1).replace(/''/g, "'")
+  return value
+}
 
 /**
  * 解析 `scope` 的值：以 `;` 分隔（也接受换行/中文分号，容错用户手写）。
@@ -44,15 +58,28 @@ export function parseSkillContent(raw: string): ParsedSkillMeta {
   let name = ''
   let description = ''
   let scope: string[] = []
-  for (const line of m[1]!.split(/\r?\n/)) {
-    const kv = /^[\s]*([A-Za-z_-]+)[\s]*:[\s]*(.*)$/.exec(line)
+  const lines = m[1]!.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    // 只读顶层字段。metadata 等嵌套对象的 name、scope 不属于技能本身。
+    const kv = /^([A-Za-z_-]+)\s*:\s*(.*)$/.exec(lines[i]!)
     if (!kv) continue
     const key = kv[1]!.toLowerCase()
-    const val = kv[2]!.trim().replace(/^["']|["']$/g, '')
+    const rawValue = kv[2]!.trim()
+    const isScope = key === 'scope' || key === 'paths'
+    if (/^[>|][+-]?$/.test(rawValue) || (isScope && !rawValue)) {
+      const block: string[] = []
+      while (i + 1 < lines.length && /^(?:\s|$)/.test(lines[i + 1]!)) block.push(lines[++i]!.trim())
+      if (isScope) scope = parseScopeValue(block.map(s => scalar(s.replace(/^-\s+/, ''))).join(';'))
+      else if (key === 'description' || key === 'desc') {
+        description = block.join(rawValue.startsWith('>') ? ' ' : '\n').trim()
+      }
+      continue
+    }
+    const val = scalar(rawValue)
     if (!val) continue
     if (key === 'name') name = val
     else if (key === 'description' || key === 'desc') description = val
-    else if (key === 'scope' || key === 'paths') scope = parseScopeValue(val)
+    else if (isScope) scope = parseScopeValue(val)
   }
   return { name, description, scope, body: (m[2] ?? '').trim() }
 }
@@ -113,7 +140,7 @@ export function slugifyRaw(name: string): string {
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 
 export function isValidSkillId(id: string): boolean {
-  return ID_RE.test(id)
+  return typeof id === 'string' && ID_RE.test(id) && safeFileName(id, { maxLen: 64 }) === id
 }
 
 /**
@@ -138,9 +165,13 @@ export function skillIdBase(name: string, fallback: string): string {
 
 /** 在已有 id 集合里去重（追加 -2/-3… 后缀） */
 export function uniqueSkillId(base: string, existing: ReadonlySet<string>): string {
-  if (!existing.has(base)) return base
+  // 后缀也计入 64 字符上限，否则写入成功的文件会被 listIds 过滤。
+  const short = (slugifyRaw(base) || 'skill').slice(0, 64).replace(/-+$/, '')
+  const stem = isValidSkillId(short) ? short : 'skill-' + short
+  if (!existing.has(stem)) return stem
   for (let i = 2; ; i++) {
-    const next = `${base}-${i}`
+    const suffix = '-' + i
+    const next = stem.slice(0, 64 - suffix.length).replace(/-+$/, '') + suffix
     if (!existing.has(next)) return next
   }
 }
@@ -156,18 +187,28 @@ export function buildSkillMarkdown(
   name: string,
   description: string,
   body: string,
-  scope?: readonly string[]
+  scope?: readonly string[],
+  original?: string
 ): string {
   const meta = [`name: ${quoteValue(name || '未命名技能')}`]
   if ((description || '').trim()) meta.push(`description: ${quoteValue(description.trim())}`)
   // F12：绑定目录写在 frontmatter（空数组不写该键 —— 保持老文件的形状不变，diff 干净）
   const scopeValue = formatScopeValue(scope)
   if (scopeValue) meta.push(`scope: ${quoteValue(scopeValue)}`)
+  // 编辑器只管理上面的几个字段。保留导入包的 license、metadata 和其他扩展字段及缩进。
+  const previous = original && FRONTMATTER_RE.exec(original.replace(/^\uFEFF/, ''))?.[1]
+  if (previous) {
+    let keep = false
+    for (const line of previous.split(/\r?\n/)) {
+      if (/^\S/.test(line)) keep = !/^(?:name|desc|description|scope|paths)\s*:/i.test(line)
+      if (keep) meta.push(line)
+    }
+  }
   const normalizedBody = (body ?? '').replace(/^\uFEFF?/, '').trim()
   return `---\n${meta.join('\n')}\n---\n${normalizedBody ? `\n${normalizedBody}\n` : ''}`
 }
 
 function quoteValue(v: string): string {
-  // 含冒号等特殊字符时加引号，避免破坏 frontmatter 解析
-  return /[:#[\]]/.test(v) ? `"${v.replace(/"/g, '\\"')}"` : v
+  // JSON 字符串同时是合法的 YAML 双引号标量，换行不会被读成额外元数据。
+  return /[:#[\]"'\\\r\n\t]/.test(v) ? JSON.stringify(v) : v
 }

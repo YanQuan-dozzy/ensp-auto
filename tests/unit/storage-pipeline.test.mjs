@@ -239,8 +239,41 @@ test('T4.4 migrateDirectory：分批回报进度，done 单调递增到 total', 
   fs.rmSync(dest, { recursive: true, force: true })
 })
 
-test('T4.4 migrateDirectory：返回 Promise（不再是同步阻塞调用）', () => {
-  const p = migrateDirectory('x', 'y')
+test('迁移拒绝目录相互包含，包括通过目录联接指回源目录的路径', async (t) => {
+  const dir = tmpDir('overlap')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const src = path.join(dir, 'current')
+  fs.mkdirSync(src)
+  await assert.rejects(migrateDirectory(src, dir), /互相包含/)
+  await assert.rejects(migrateDirectory(src, path.join(src, 'new')), /互相包含/)
+  assert.deepEqual(fs.readdirSync(src), [])
+  const alias = path.join(dir, 'alias')
+  fs.symlinkSync(src, alias, 'junction')
+  await assert.rejects(migrateDirectory(src, alias), /相同/)
+})
+
+test('迁移不通过目标中的目录联接写出根目录，并保留用户自己命名的 Network 子目录', async (t) => {
+  const dir = tmpDir('junction')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const src = path.join(dir, 'src')
+  const dest = path.join(dir, 'dest')
+  const outside = path.join(dir, 'outside')
+  for (const d of [dest, outside, path.join(src, 'sessions', 'sub'), path.join(src, 'skills', 'Network')]) {
+    fs.mkdirSync(d, { recursive: true })
+  }
+  fs.symlinkSync(outside, path.join(dest, 'sessions'), 'junction')
+  fs.writeFileSync(path.join(src, 'sessions', 'sub', 'data'), 'private')
+  fs.writeFileSync(path.join(src, 'skills', 'Network', 'SKILL.md'), 'demo')
+  const result = await migrateDirectory(src, dest)
+  assert.deepEqual(result.failed, [path.join('sessions', 'sub', 'data')])
+  assert.deepEqual(fs.readdirSync(outside), [])
+  assert.equal(fs.readFileSync(path.join(dest, 'skills', 'Network', 'SKILL.md'), 'utf8'), 'demo')
+})
+
+test('T4.4 migrateDirectory：返回 Promise（不再是同步阻塞调用）', (t) => {
+  const dir = tmpDir('async')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const p = migrateDirectory(path.join(dir, 'missing'), path.join(dir, 'target'))
   assert.ok(p instanceof Promise, '必须是异步的，否则大目录会冻住主进程')
-  return p.catch(() => undefined)
+  return assert.rejects(p, { code: 'ENOENT' })
 })

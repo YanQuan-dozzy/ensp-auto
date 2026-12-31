@@ -20,10 +20,7 @@ export function registerTopologyIpc(
   getWindow: () => BrowserWindow | null,
   emit: EmitFn
 ): void {
-  ipcMain.handle(INVOKE.topologyClear, async () => {
-    services.topology.clear()
-    return services.topology.snapshot()
-  })
+  ipcMain.handle(INVOKE.topologyClear, async () => services.topology.clear())
 
   ipcMain.handle(INVOKE.topologyGet, async () => services.topology.snapshot())
 

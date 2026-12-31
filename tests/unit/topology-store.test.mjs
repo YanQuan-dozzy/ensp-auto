@@ -29,6 +29,84 @@ function manualNodes(ids, extra = {}) {
   return ids.map((id) => ({ id, name: id, role: 'switch', source: 'manual', ...extra }))
 }
 
+test('合并会话与工程节点时同时对齐连线端点，同一条线可以跨来源删除', (t) => {
+  const store = tmpStore(t)
+  const nodes = FILE_TOPO.nodes.map((n, i) => ({ ...n, deviceId: 'd' + i }))
+  const link = { id: 'file', from: 'SW1', to: 'PC3', lineKey: 'GE0/0/7->GE0/0/1', source: 'file' }
+  store.setFile({ nodes, links: [link], updatedAt: 1 }, 'lab.topo')
+  const discovered = {
+    nodes: nodes.map((n) => ({ ...n, id: n.deviceId })),
+    links: [{ id: 's', from: 'd1', to: 'd0', lineKey: 'GE0/0/1->GE0/0/7', source: 'discovered' }],
+    updatedAt: 2
+  }
+  assert.deepEqual(store.set(discovered).links, [link])
+  store.remove({ linkKeys: [linkIdentity(link)] })
+  assert.deepEqual(store.set(discovered).links, [])
+  store.remove({ nodeIds: ['PC3'] })
+  const changed = { ...discovered, links: [{ ...discovered.links[0], lineKey: 'GE0/0/2->GE0/0/8' }] }
+  assert.deepEqual(store.set(changed).links, [])
+})
+
+test('刷新期间更换工程、清空或再次刷新，旧响应不能回写，也不再查询后续设备', async (t) => {
+  for (const mode of ['switch', 'clear', 'refresh']) {
+    const store = tmpStore(t)
+    store.setFile(FILE_TOPO, 'a.topo')
+    const pending = Promise.withResolvers()
+    let late = 0
+    const first = store.refresh([
+      { id: 'old', name: 'old', exec: () => pending.promise },
+      { id: 'stale', name: 'stale', exec: () => { late++ } }
+    ])
+    if (mode === 'switch') store.setFile(FILE_TOPO, 'b.topo')
+    if (mode === 'clear') store.clear()
+    if (mode === 'refresh') await store.refresh([{ id: 'new', name: 'new', exec: async () => ({ ok: true, clean: '' }) }])
+    const before = store.snapshot()
+    pending.resolve({ ok: true, clean: '' })
+    await assert.rejects(first, /忽略旧结果/)
+    assert.deepEqual(store.snapshot().nodes, before.nodes)
+    assert.equal(late, 0)
+  }
+})
+
+test('刷新中止、回显截断或无设备时保留原来的实采层，手动改动仍能并入有效刷新', async (t) => {
+  const store = tmpStore(t)
+  store.set(FILE_TOPO)
+  const ac = new AbortController()
+  const p = { id: 'd', name: 'D', exec: async () => ({ ok: true, clean: '' }) }
+  await assert.rejects(store.refresh([]), /没有已连接设备/)
+  await assert.rejects(store.refresh([{ ...p, exec: async () => ({ ok: true, clean: '', truncated: true }) }]), /不完整/)
+  const task = store.refresh([p], ac.signal)
+  ac.abort()
+  await assert.rejects(task, { name: 'AbortError' })
+  assert.equal(store.snapshot().links.length, 1)
+  const next = store.refresh([p])
+  store.applyManual({ nodes: manualNodes(['m-node-1']), links: [] })
+  assert.deepEqual((await next).nodes.map((n) => n.id), ['d', 'm-node-1'])
+})
+
+test('重导入或切回已修改的工程，立即清理消失节点关联的手动链路', (t) => {
+  for (const switchFile of [true, false]) {
+    const store = tmpStore(t)
+    store.setFile(FILE_TOPO, 'old.topo')
+    store.applyManual({ nodes: [], links: [{ id: 'm', from: 'SW1', to: 'PC3', source: 'manual' }] })
+    if (switchFile) store.setFile(FILE_TOPO, 'other.topo')
+    const current = store.setFile({ nodes: [FILE_TOPO.nodes[0]], links: [], updatedAt: 2 }, 'old.topo')
+    assert.deepEqual(current.links, [])
+  }
+})
+
+test('重新导入或刷新返回合并视图，保留上次编辑的位置和删除标记', (t) => {
+  const store = tmpStore(t)
+  store.setFile(FILE_TOPO, 'test.topo')
+  store.applyManual({ nodes: manualNodes(['SW1'], { x: 230, y: 110 }), links: [] })
+  store.remove({ nodeIds: ['PC3'] })
+  for (const view of [store.setFile(FILE_TOPO, 'test.topo'), store.set(FILE_TOPO)]) {
+    assert.equal(view.nodes.length, 1)
+    assert.equal(view.nodes[0].x, 230)
+    assert.equal(view.links.length, 0)
+  }
+})
+
 test('applyManual：连续保存互不覆盖（第二次只带新链路，节点/先前链路仍保留）', (t) => {
   const store = tmpStore(t)
   store.applyManual({ nodes: manualNodes(['SW1', 'PC3']), links: [] })

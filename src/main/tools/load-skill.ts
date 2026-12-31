@@ -28,7 +28,7 @@ export const loadSkill: ToolSpec<{ name: string }> = {
   schema: Type.Object(
     {
       name: Type.String({
-        description: '技能名称，取自系统提示「已启用技能」目录中的条目（如「OSPF 排障」）'
+        description: '技能名称，重名时传已启用目录中的 id:标识，例如 id:ospf-2'
       })
     },
     { additionalProperties: false }
@@ -58,16 +58,18 @@ export const loadSkill: ToolSpec<{ name: string }> = {
     const norm = (s: string): string => s.trim().toLowerCase()
     const target = norm(raw)
     // 先精确（忽略大小写），再唯一包含匹配；命中多个时拒绝猜测
-    const exact = skills.find((s) => norm(s.name) === target)
-    const partial = exact ? [] : skills.filter((s) => norm(s.name).includes(target))
-    const hit = exact ?? (partial.length === 1 ? partial[0] : undefined)
+    const byId = target.startsWith('id:')
+    const exact = skills.filter(s => byId ? s.id && s.id === target.slice(3).trim() : norm(s.name) === target)
+    const matches = exact.length || byId ? exact : skills.filter(s => norm(s.name).includes(target))
+    const hit = matches.length === 1 ? matches[0] : undefined
     if (!hit) {
       const names = skills.map((s) => s.name).filter(Boolean)
       const available = names.length > 0 ? names.join('、') : '（当前没有已启用技能）'
-      if (partial.length > 1) {
+      if (matches.length > 1) {
+        const choices = matches.map(s => s.id ? `${s.name}（id:${s.id}）` : s.name)
         return fail(
           'AMBIGUOUS',
-          `技能名「${raw}」匹配到多个技能：${partial.map((s) => s.name).join('、')}。请传完整名称。`,
+          `技能名「${raw}」匹配到多个技能：${choices.join('、')}。请传完整名称或 id:标识。`,
           { ms: Date.now() - t0 }
         )
       }
@@ -83,6 +85,7 @@ export const loadSkill: ToolSpec<{ name: string }> = {
     const content = truncated ? body.slice(0, SKILL_LOAD_MAX_CHARS) : body
     return ok(
       {
+        ...(hit.id ? { id: hit.id } : {}),
         name: hit.name,
         description: hit.description ?? '',
         content,

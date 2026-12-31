@@ -18,6 +18,7 @@
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:tests",
     "verify": "npm run typecheck && python tools/check-doc-paths.py && npm run build",
     "test": "node tests/harness/bundle.mjs && node --test \"tests/unit/*.test.mjs\"",
+    "test:smoke": "npm run build && node tests/harness/bundle.mjs && electron tests/smoke/renderer.cjs",
     "dist:prepare": "electron-vite build",
     "dist": "npm run dist:prepare && electron-builder --win --publish never"
   },

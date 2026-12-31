@@ -191,6 +191,10 @@ test('DeviceSession：回放快照带回当前编码，并随判定更新 + 广�
     // 设置里改成强制 utf8 → 会话即时跟随（无需重连），终端据此重画整屏
     session.setEncodingPref('utf8')
     assert.equal(session.terminalBuffer().encoding, 'utf8')
+    const before = session.terminalBuffer()
+    assert.equal(before.seq, before.segments.at(-1).seq)
+    session.clearTerminalBuffer()
+    assert.deepEqual(session.terminalBuffer(), { encoding: 'utf8', segments: [], seq: before.seq })
   } finally {
     session.close()
     await mock.close()

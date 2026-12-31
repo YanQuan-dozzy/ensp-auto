@@ -67,7 +67,10 @@ export interface TopologyProbe {
   exec(
     cmd: string,
     opts?: { timeoutMs?: number; signal?: AbortSignal }
-  ): Promise<{ ok: boolean; clean: string; error?: string }>
+  ): Promise<{
+    ok: boolean; clean: string; error?: string; errorCode?: string
+    truncated?: boolean; decodeIssues?: boolean; awaitingConfirm?: boolean; settled?: string; prompt?: string
+  }>
 }
 
 /**
@@ -76,12 +79,13 @@ export interface TopologyProbe {
  */
 export async function deriveTopology(
   probes: readonly TopologyProbe[],
-  opts?: { signal?: AbortSignal }
+  opts?: { signal?: AbortSignal; requireComplete?: boolean }
 ): Promise<Topology> {
   const nodes: TopologyNode[] = []
   const links: TopologyLink[] = []
   const byName = new Map<string, TopologyNode>()
   const byId = new Map<string, TopologyNode>()
+  const ambiguous = new Set<string>()
   /** 已产出的「线」集合：按设备对 + 端口对去重（同一物理链路的另一端也会报到它） */
   const seenLines = new Set<string>()
 
@@ -95,23 +99,37 @@ export async function deriveTopology(
     }
     nodes.push(node)
     byId.set(node.id, node)
-    byName.set(node.name.toLowerCase(), node)
+    const name = node.name.toLowerCase()
+    if (byName.has(name)) ambiguous.add(name)
+    byName.set(name, node)
   }
 
   for (const p of probes) {
+    opts?.signal?.throwIfAborted()
     let result: Awaited<ReturnType<TopologyProbe['exec']>>
     try {
       result = await p.exec('display lldp neighbor', {
         timeoutMs: 8000,
         ...(opts?.signal ? { signal: opts.signal } : {})
       })
-    } catch {
+    } catch (error) {
+      opts?.signal?.throwIfAborted()
+      if (opts?.requireComplete) throw error
       continue // 命令层异常视为未开启 LLDP，跳过
+    }
+    opts?.signal?.throwIfAborted()
+    if (result.truncated || result.decodeIssues || result.awaitingConfirm ||
+        (result.ok && result.settled === 'quiet' && !result.prompt) ||
+        ['TIMEOUT', 'CLOSED', 'BUSY', 'ABORTED', 'TRUNCATED', 'UNSETTLED'].includes(result.errorCode ?? '')) {
+      if (opts?.requireComplete) throw new Error(`${p.name} 的邻居信息不完整，已保留原拓扑`)
+      continue
     }
     if (!result.ok) continue // LLDP 未配置等，不在拓扑上留错误节点
 
     const entries = parseLldpNeighbors(result.clean)
     for (const e of entries) {
+      // 重名邻居缺少唯一绑定依据，不能按遍历顺序把链路连到最后一台。
+      if (ambiguous.has(e.neighborName.toLowerCase())) continue
       const target =
         byName.get(e.neighborName.toLowerCase()) ??
         (byId.has(`neighbor:${e.neighborName}`)
@@ -132,6 +150,7 @@ export async function deriveTopology(
               }
               nodes.push(stub)
               byId.set(stub.id, stub)
+              byName.set(stub.name.toLowerCase(), stub)
               return stub
             })())
       if (!target) continue

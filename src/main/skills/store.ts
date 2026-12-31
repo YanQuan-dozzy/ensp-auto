@@ -1,4 +1,6 @@
 import fs from 'node:fs'
+import { createHash } from 'node:crypto'
+import { isUtf8 } from 'node:buffer'
 import path from 'node:path'
 import type { Skill, SkillSummary } from '@shared/types'
 import { type SkillContent } from './prompt'
@@ -130,16 +132,29 @@ export class SkillStore {
    * 元信息「改内存 + 写盘」的事务封装：写失败回滚内存。
    * R21：不回滚的话，界面与磁盘的不一致会一直挂着，直到下次重启才暴露。
    */
-  private commitMeta<T>(mutate: () => T): T {
+  private commitMeta<T>(mutate: (undo: Map<string, string | null>) => T): T {
     const before = structuredCloneSafe(this.meta)
-    const result = mutate()
+    // 每个成功修改的文件登记旧正文。null 表示本次新建，失败时只移除本次创建的文件。
+    const undo = new Map<string, string | null>()
     try {
+      const result = mutate(undo)
       this.persistMeta()
+      return result
     } catch (e) {
       this.meta = before
+      this.invalidateListCache()
+      const failed: string[] = []
+      for (const [id, content] of undo) {
+        try {
+          if (content === null) fs.rmSync(this.skillFile(id), { force: true })
+          else this.writeSkill(id, content)
+        } catch {
+          failed.push(id)
+        }
+      }
+      if (failed.length) throw new Error(`技能保存失败，以下文件未能恢复：${failed.join('、')}`, { cause: e })
       throw e
     }
-    return result
   }
 
   private publish(): void {
@@ -224,7 +239,7 @@ export class SkillStore {
   }
 
   list(): SkillSummary[] {
-    if (this.listCache) return this.listCache.map((s) => ({ ...s }))
+    if (this.listCache) return this.listCache.map((s) => ({ ...s, scope: [...s.scope] }))
     const computed = this.listIds()
       .map((id) => this.readSkill(id))
       .filter((s): s is Skill => !!s)
@@ -234,7 +249,7 @@ export class SkillStore {
       })
       .map(toSummary)
     this.listCache = computed
-    return computed.map((s) => ({ ...s }))
+    return computed.map((s) => ({ ...s, scope: [...s.scope] }))
   }
 
   /** 让列表缓存失效（任何落盘变更后都要调） */
@@ -248,11 +263,11 @@ export class SkillStore {
 
   /** 已启用技能的注入内容（system prompt 用）；带 scope 供注入层按上下文过滤（F12） */
   enabledContents(): SkillContent[] {
-    return this.meta.enabled
-      .filter((id) => this.meta.enabled.includes(id))
+    return [...new Set(this.meta.enabled)]
       .map((id) => this.readSkill(id))
       .filter((s): s is Skill => !!s)
       .map((s) => ({
+        id: s.id,
         name: s.name,
         description: s.description,
         content: s.content,
@@ -276,9 +291,10 @@ export class SkillStore {
     const body = stripFrontmatter(input.content ?? '')
     if (!body.trim()) throw new Error('技能内容不能为空')
 
-    const existing = input.id && isValidSkillId(input.id) ? this.readSkill(input.id) : null
+    if (input.id && !isValidSkillId(input.id)) throw new Error('非法技能 ID')
+    const existing = input.id ? this.readSkill(input.id) : null
     const name = (input.name ?? '').trim() || (existing?.name ?? '未命名技能')
-    const description = (input.description ?? '').trim() || (existing?.description ?? '')
+    const description = (input.description ?? existing?.description ?? '').trim()
     // F12：scope 未传 = 不改动现有绑定（否则在编辑器里改个描述就会把绑定抹掉）
     const scope = input.scope === undefined ? (existing?.scope ?? []) : cleanScope(input.scope)
 
@@ -293,8 +309,9 @@ export class SkillStore {
       }
     }
 
-    this.writeSkill(id, buildSkillMarkdown(name, description, body, scope))
-    this.commitMeta(() => {
+    this.commitMeta((undo) => {
+      this.writeSkill(id, buildSkillMarkdown(name, description, body, scope, existing?.content))
+      undo.set(id, existing?.content ?? null)
       if (!(id in this.meta.createdAt)) this.meta.createdAt[id] = Date.now()
       if (existing?.builtin && !this.meta.builtin.includes(id)) this.meta.builtin.push(id)
     })
@@ -305,13 +322,11 @@ export class SkillStore {
   }
 
   remove(id: string): boolean {
-    if (!isValidSkillId(id) || !this.readSkill(id)) return false
-    try {
-      fs.rmSync(this.skillFile(id), { force: true })
-    } catch {
-      return false
-    }
-    this.commitMeta(() => {
+    const previous = this.get(id)
+    if (!previous) return false
+    this.commitMeta((undo) => {
+      fs.rmSync(this.skillFile(id))
+      undo.set(id, previous.content)
       this.meta.enabled = this.meta.enabled.filter((x) => x !== id)
       // 刻意不摘 builtin 台账：它记录「曾预置过」，增量预置靠它做到「删了不复活」
       delete this.meta.createdAt[id]
@@ -330,102 +345,92 @@ export class SkillStore {
     return this.list()
   }
 
-  /** 从一组 .md 文件导入技能（文件选择/目录扫描共用），同名 id 已存在则跳过 */
+  /** 单次勾选在主进程合并到最新集合，避免连续操作拿同一份旧列表互相覆盖。 */
+  setOneEnabled(id: string, enabled: boolean): SkillSummary[] {
+    if (!this.get(id)) throw new Error('技能不存在，无法更新启用状态')
+    const next = new Set(this.meta.enabled)
+    if (enabled) next.add(id)
+    else next.delete(id)
+    return this.setEnabled([...next])
+  }
+
+  /** 文件和文件夹共用导入逻辑。先按内容去重，避免重名技能删除中间编号后再次导入。 */
   importFromPaths(filePaths: string[]): ImportSkillResult {
     const existing = new Set(this.listIds())
     const created: SkillSummary[] = []
     const skipped: string[] = []
-
-    for (const filePath of filePaths) {
-      let ext: string
-      let isDir = false
+    const files: string[] = []
+    for (const p of filePaths) {
       try {
-        const stat = fs.statSync(filePath)
-        isDir = stat.isDirectory()
-        ext = isDir ? '.md' : path.extname(filePath).toLowerCase()
+        if (fs.statSync(p).isDirectory()) files.push(...walkMarkdown(p))
+        else files.push(p)
       } catch {
-        skipped.push(path.basename(filePath))
-        continue
-      }
-      if (!isDir) {
-        this.importOneFile(filePath, ext, existing, created, skipped)
-        continue
-      }
-      // 目录：递归收集 .md（覆盖 SKILL.md / *.skill.md 子目录场景），跳过 readme
-      for (const f of walkMarkdown(filePath)) {
-        this.importOneFile(f, '.md', existing, created, skipped)
+        skipped.push(path.basename(p) + '（路径不可读）')
       }
     }
-    // 导入期 created 只是「写成功了哪些」；元信息落盘失败必须让调用方看到
-    this.persistMeta()
-    this.publish()
+    const contents = new Map<string, string>()
+    for (const id of existing) {
+      const skill = this.readSkill(id)
+      if (skill) contents.set(contentKey(skill.content), id)
+    }
+    this.commitMeta(undo => {
+      for (const file of files) {
+        const base = path.basename(file)
+        if (!/\.md$/i.test(base) || /^readme\.md$/i.test(base)) {
+          skipped.push(base + '（非技能文档）')
+          continue
+        }
+        let raw: string
+        try {
+          const stat = fs.statSync(file)
+          if (!stat.isFile() || stat.size > 2 * 1024 * 1024) {
+            skipped.push(base + '（不是普通文件或超过 2 MiB）')
+            continue
+          }
+          const bytes = fs.readFileSync(file)
+          if (!isUtf8(bytes) || bytes.includes(0)) {
+            skipped.push(base + '（需要 UTF-8 文本）')
+            continue
+          }
+          raw = bytes.toString('utf8')
+        } catch {
+          skipped.push(base + '（读取失败）')
+          continue
+        }
+        const fallback = fileNameToSkillName(base)
+        const meta = deriveSkillMeta(raw, fallback)
+        if (!meta.body) {
+          skipped.push(base + '（技能正文为空）')
+          continue
+        }
+        const content = parseSkillContent(raw).name
+          ? raw
+          : buildSkillMarkdown(meta.name, meta.description, meta.body, meta.scope, raw)
+        const key = contentKey(content)
+        const identical = contents.get(key)
+        if (identical) {
+          skipped.push(`${base}（已存在：${identical}）`)
+          continue
+        }
+        const id = uniqueSkillId(skillIdBase(meta.name, fallback), existing)
+        this.writeSkill(id, content)
+        undo.set(id, null)
+        existing.add(id)
+        contents.set(key, id)
+        this.meta.createdAt[id] = Date.now()
+        const skill = this.readSkill(id)
+        if (!skill) throw new Error(`技能导入后读取失败：${base}`)
+        created.push(toSummary(skill))
+      }
+    })
+    if (created.length) this.publish()
     return { created, skipped }
   }
+}
 
-  private importOneFile(
-    filePath: string,
-    ext: string,
-    existing: Set<string>,
-    created: SkillSummary[],
-    skipped: string[]
-  ): void {
-    const base = path.basename(filePath)
-    if (ext !== '.md' || /^readme\.md$/i.test(base)) {
-      skipped.push(`${base}（非技能文档）`)
-      return
-    }
-    let raw: string
-    try {
-      raw = fs.readFileSync(filePath, 'utf8')
-    } catch {
-      skipped.push(`${base}（读取失败）`)
-      return
-    }
-    const fallbackName = fileNameToSkillName(path.basename(filePath, '.md'))
-    const meta = deriveSkillMeta(raw, fallbackName)
-    const idBase = skillIdBase(meta.name, fallbackName)
-
-    // 落盘内容先算出来：有 frontmatter 就原样存，没有就补一份（前缀文件名转的可读名），
-    // 避免后续 readSkill 只能回退到 id 名（如 SKILL.md → skill）
-    const content = parseSkillContent(raw).name
-      ? raw
-      : buildSkillMarkdown(meta.name, meta.description, meta.body)
-
-    // R46：同基名不再一律跳过。先看「有没有一份内容完全相同的」——有才是真重复，
-    // 明确报「已存在」；否则按 -2/-3… 分配新 id，让同目录里的同名（如多个中文名）
-    // 文件都能导入进来，而不是只留第一个、其余静默消失。
-    const identical = this.findIdenticalContent(idBase, content, existing)
-    if (identical) {
-      skipped.push(`${path.basename(filePath)}（已存在：${identical}）`)
-      return
-    }
-    const id = uniqueSkillId(idBase, existing)
-    existing.add(id)
-    this.writeSkill(id, content)
-    if (!(id in this.meta.createdAt)) this.meta.createdAt[id] = Date.now()
-    const skill = this.readSkill(id)
-    if (skill) created.push(toSummary(skill))
-  }
-
-  /**
-   * 在「同 id 基名」的候选里找内容一致的那份（skill、skill-2、skill-3…）。
-   *
-   * 只沿着同基名往后找，不做全量扫描：导入一批文件时的读盘量与「重复技能数」成正比，
-   * 而不是与技能总数成正比。
-   */
-  private findIdenticalContent(
-    idBase: string,
-    content: string,
-    existing: ReadonlySet<string>
-  ): string | null {
-    if (!existing.has(idBase)) return null
-    const candidates = [idBase]
-    for (let i = 2; existing.has(`${idBase}-${i}`); i++) candidates.push(`${idBase}-${i}`)
-    for (const id of candidates) {
-      if (this.readSkill(id)?.content === content) return id
-    }
-    return null
-  }
+function contentKey(content: string): string {
+  const text = content.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim()
+  return createHash('sha256').update(text).digest('hex')
 }
 
 // ———————————————— helpers ————————————————
@@ -458,7 +463,14 @@ export function walkMarkdown(dir: string): string[] {
   const out: string[] = []
   const walk = (d: string): void => {
     try {
-      for (const entry of fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const entries = fs.readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))
+      // 标准技能包只有一个入口。references 中的说明文档不能被另行注册成技能。
+      const main = entries.find(e => e.isFile() && /^skill\.md$/i.test(e.name))
+      if (main) {
+        out.push(path.join(d, main.name))
+        return
+      }
+      for (const entry of entries) {
         const p = path.join(d, entry.name)
         if (entry.isDirectory()) walk(p)
         else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) out.push(p)

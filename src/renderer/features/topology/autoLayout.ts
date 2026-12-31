@@ -285,6 +285,20 @@ export function computeAutoLayout(
   return layoutTopology(nodes, links, options).positions
 }
 
+/** 导入时自动重排和工具栏手动重排共用同一套坐标覆盖。 */
+export function autoLayoutNodes(nodes: TopologyNode[], links: TopologyLink[]): TopologyNode[] {
+  const positions = computeAutoLayout(nodes, links, { sourcePos: sourcePosOf(nodes) })
+  return nodes.map(({ id, name, role, model }) => {
+    const p = positions.get(id)
+    return {
+      id, name, role,
+      ...(model ? { model } : {}),
+      ...(p ? { x: Math.round(p.x), y: Math.round(p.y) } : {}),
+      source: 'manual'
+    }
+  })
+}
+
 /**
  * 横向思维导图排布（B4 第四批）—— 给**副区域**用。
  *

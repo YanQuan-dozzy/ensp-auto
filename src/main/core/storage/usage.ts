@@ -197,8 +197,13 @@ export function validateUserDataTarget(raw: unknown, currentUserDataDir: string)
   if (isDriveRoot(resolved)) {
     throw new Error(`不能把数据主目录设为磁盘根目录：${resolved}`)
   }
-  if (resolved === path.resolve(currentUserDataDir)) {
+  const rel = path.relative(currentUserDataDir, resolved)
+  if (!rel) {
     throw new Error('目标目录与当前数据目录相同，无需切换')
+  }
+  const inside = (p: string): boolean => !path.isAbsolute(p) && p !== '..' && !p.startsWith('..' + path.sep)
+  if (inside(rel) || inside(path.relative(resolved, currentUserDataDir))) {
+    throw new Error('新旧数据目录不能互相包含，请另选一个独立目录')
   }
   return resolved
 }

@@ -18,14 +18,19 @@ import type { BrowserWindow } from 'electron'
  */
 export function registerAgentIpc(services: Services, getWindow: () => BrowserWindow | null): void {
 
-  ipcMain.handle(INVOKE.agentRun, async (_e, args: { sessionId?: string; text?: string; rootId?: string | null; startNodeId?: string | null; attachments?: unknown; planMode?: unknown }) => {
+  ipcMain.handle(INVOKE.agentRun, async (_e, args: { sessionId?: string; text?: string; rootId?: string | null; startNodeId?: string | null; reuseRoot?: boolean; attachments?: unknown; planMode?: unknown }) => {
     const sessionId = toStr(args?.sessionId)
     const text = toStr(args?.text).trim()
     if (!sessionId) throw new Error('缺少会话 ID')
     if (!text) throw new Error('指令不能为空')
     if (services.isAgentRunning(sessionId)) throw new Error('该会话已有任务在运行')
     const rootId = args?.rootId && /^s-[0-9a-f]{8}$/.test(args.rootId) ? args.rootId : null
-    const startNodeId = args?.startNodeId && /^n-/.test(toStr(args.startNodeId)) ? toStr(args.startNodeId) : null
+    const startNodeId = toStr(args?.startNodeId) || null
+    if (startNodeId && (!rootId || (startNodeId !== rootId && !/^n-/.test(startNodeId)))) {
+      throw new Error('非法分支起点')
+    }
+    const reuseRoot = args?.reuseRoot === true
+    if (reuseRoot && (!rootId || startNodeId)) throw new Error('无法重新生成首条回答')
     // v1.5：附件以磁盘为准重建 —— 渲染层回传的 size/kind/preview 一律不采信
     const attachments = describeAttachments(services, args?.attachments)
     // v2.7：计划模式。只接受严格 true，渲染层传别的字符串一律当关（安全侧默认）
@@ -34,7 +39,7 @@ export function registerAgentIpc(services: Services, getWindow: () => BrowserWin
     // catch，把错误转成 error + done 事件回执，避免 unhandled rejection + 渲染层
     // agentRunning 卡死在 true。
     void services
-      .startAgent(sessionId, text, { rootId, startNodeId, attachments, planMode })
+      .startAgent(sessionId, text, { rootId, startNodeId, reuseRoot, attachments, planMode })
       .catch((e: unknown) => services.emitAgentFailure(sessionId, e))
     return { started: true }
   })
@@ -138,6 +143,7 @@ export function registerAgentIpc(services: Services, getWindow: () => BrowserWin
   ipcMain.handle(INVOKE.sessionDelete, async (_e, args: { rootId?: string }) => {
     const rootId = toStr(args?.rootId)
     if (!/^s-[0-9a-f]{8}$/.test(rootId)) throw new Error('非法会话 ID')
+    if (services.isRootRunning(rootId)) throw new Error('任务执行中不能删除此会话')
     const removed = services.sessionTree.deleteSession(rootId)
     // v2.7：连带清掉该会话的任务清单，避免 todos.json 里留孤儿条目
     if (removed) services.todos.remove(rootId)
@@ -153,7 +159,10 @@ export function registerAgentIpc(services: Services, getWindow: () => BrowserWin
       const rootId = toStr(args?.rootId)
       const nodeId = toStr(args?.nodeId)
       if (!/^s-[0-9a-f]{8}$/.test(rootId)) throw new Error('非法会话 ID')
-      if (!/^n-/.test(nodeId)) throw new Error('非法节点 ID')
+      if (!/^n-/.test(nodeId) && !(nodeId === rootId && args.keepSelf === true)) {
+        throw new Error('非法节点 ID')
+      }
+      if (services.isRootRunning(rootId)) throw new Error('任务执行中不能删除消息')
       return services.sessionTree.deleteFromNode(rootId, nodeId, {
         keepSelf: args?.keepSelf === true
       })

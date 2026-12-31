@@ -222,8 +222,45 @@ test('probeModelEndpoint：未配密钥 → skipped；端点缺失 → fail，�
   assert.equal(called, 0, '前置校验不通过时不该发请求')
 })
 
+test('模型端点返回登录页、错误对象、空回复或协议不匹配时不判为通过', async () => {
+  const profile = { ...newProfileDraft('deepseek'), id: 'test', model: 'offline' }
+  for (const body of ['', '{}', '<html>login</html>', '{"error":{"message":"bad"}}', '{"choices":[]}', '{"candidates":[{}]}']) {
+    const r = await probeModelEndpoint({
+      profile, apiKey: 'test-only-key', fetchImpl: async () => ({ status: 200, text: async () => body })
+    })
+    assert.equal(r.level, 'fail')
+    assert.match(r.detail, /有效模型回复/)
+  }
+  for (const [provider, body] of [
+    ['anthropic', { content: [{ type: 'text', text: 'ok' }] }],
+    ['google', { candidates: [{ content: { parts: [{ text: 'ok' }] } }] }],
+    ['deepseek', { choices: [{ message: { reasoning_content: 'ok' } }] }]
+  ]) {
+    const r = await probeModelEndpoint({
+      profile: { ...profile, provider }, apiKey: 'test-only-key',
+      fetchImpl: async () => ({ status: 200, text: async () => JSON.stringify(body) })
+    })
+    assert.equal(r.level, 'ok')
+  }
+})
+
+test('模型探活错误回显中的当前密钥在截断和返回渲染层前隐藏', async () => {
+  const apiKey = 'offline-key-only'
+  for (const fetchImpl of [
+    async () => ({ status: 401, text: async () => 'invalid ' + apiKey }),
+    async () => { throw Error('fetch failed ' + apiKey) }
+  ]) {
+    const r = await probeModelEndpoint({
+      profile: { ...newProfileDraft('deepseek'), id: 'test', model: 'offline' }, apiKey, fetchImpl
+    })
+    assert.equal(r.level, 'fail')
+    assert.equal(JSON.stringify(r).includes(apiKey), false)
+    assert.match(r.detail, /已隐藏/)
+  }
+})
+
 test('probeModelEndpoint：与体检同一套口径 —— 结论文案包含模型名与耗时', async () => {
-  const fetchImpl = async () => ({ status: 200, text: async () => '{}' })
+  const fetchImpl = async () => ({ status: 200, text: async () => '{"choices":[{"message":{"content":"pong"}}]}' })
   const r = await probeModelEndpoint({
     profile: { ...newProfileDraft('deepseek'), id: 'p-z', model: 'deepseek-flash' },
     apiKey: 'sk-test',

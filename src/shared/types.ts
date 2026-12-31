@@ -189,6 +189,8 @@ export interface RunInput {
 export type AgentEvent =
   | { type: 'plan'; steps: string[] }
   | { type: 'text'; delta: string }
+  /** 撤回失败模型请求的流式正文，长度单位与 String.slice 一致。 */
+  | { type: 'discard_partial'; chars: number }
   /** v2.2：一段思考结束（模型 reasoning），界面渲染为可折叠的「思考」行，与正文分离 */
   | { type: 'thinking'; text: string }
   | {
@@ -322,7 +324,7 @@ export type AgentEvent =
    * （标题事件只在开了自动命名时才发），消息删除/重新生成都依赖它定位会话树。
    * 由宿主（services）在 startAgent 定位到 runRootId 后立刻下发，每次 run 都发。
    */
-  | { type: 'session_bound'; rootId: string }
+  | { type: 'session_bound'; rootId: string; model?: string }
   | { type: 'error'; message: string; recoverable: boolean }
   /** v2.2：任务收尾事件；ms 为本轮任务耗时（毫秒），界面据此渲染「完成 + 耗时」收尾卡 */
   | { type: 'done'; reason: 'completed' | 'aborted' | 'failed'; ms: number }
@@ -348,6 +350,8 @@ export interface TopologyNode {
   model?: string
   /** 关联到可连接的设备 ID；无则说明是纯展示节点（如 PC/未匹配到的邻居） */
   deviceId?: string
+  /** 工程文件明确无控制台，导出时保留 com_port="0"，不自动占用端口。 */
+  consoleDisabled?: boolean
   /** 有序接口名数组（file 层从工程文件 slot/interface 解析，供详情面板展示） */
   interfaces?: string[]
   x?: number

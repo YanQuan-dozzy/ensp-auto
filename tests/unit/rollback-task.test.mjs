@@ -130,13 +130,17 @@ const SNAPSHOT_WITH_EXTRA_IFACE = [
 ].join('\n')
 
 test('rollback_task：只弹一次闸门，逐台走 restore 内部路径并落变更记录', async () => {
+  let restored = false
   const { deviceId, snapshots, changes, ctx, gateCalls, teardown } = await setup({
     handlers: [
+      { match: /^display current-configuration$/i, respond: () => ({
+        text: restored ? SNAPSHOT_WITH_EXTRA_IFACE : SNAPSHOT_WITH_EXTRA_IFACE.split('interface GigabitEthernet0/0/1')[0] + 'return'
+      }) },
       {
         match: /^interface GigabitEthernet0\/0\/1$/i,
         respond: () => ({ text: '', prompt: '[Huawei-GigabitEthernet0/0/1]' })
       },
-      { match: /^ip address 10\.0\.0\.99 255\.255\.255\.0$/i, respond: () => ({ text: '' }) }
+      { match: /^ip address 10\.0\.0\.99 255\.255\.255\.0$/i, respond: () => { restored = true; return { text: '' } } }
     ]
   })
   try {

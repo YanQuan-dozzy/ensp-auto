@@ -12,6 +12,8 @@
  * 用户可在技能模块导入「企业级命令手册」补充覆盖（F1 的设计：词典可作为技能分发）。
  */
 
+import { explainVrpError, type VrpErrorGuide } from './vrp-errors'
+
 export interface VrpCommandFact {
   /** 合法语法（占位符用 <> 或 [] 标注可选） */
   syntax: string
@@ -409,8 +411,13 @@ export const VRP_TOPICS: readonly VrpTopicEntry[] = [
       },
       {
         syntax: 'display interface [<接口名>] brief',
-        description: '查接口物理/协议双 up 状态与地址',
+        description: '查看接口的物理状态、协议状态和流量利用率',
         example: 'display interface brief'
+      },
+      {
+        syntax: 'display ip interface brief',
+        description: '查看三层接口的 IPv4 地址、掩码和物理、协议状态。需要核对地址时优先用这一条。',
+        example: 'display ip interface brief'
       },
       {
         syntax: 'display this',
@@ -1043,7 +1050,7 @@ export const VRP_TOPICS: readonly VrpTopicEntry[] = [
  * 让 "Static-Route" / "static_route" / "静态路由" 命中同一主题。
  */
 function normalizeTopic(s: string): string {
-  return s.toLowerCase().replace(/[\s_\-]+/g, '')
+  return s.normalize('NFKC').toLowerCase().replace(/[\s_\-]+/g, '')
 }
 
 /** 正文检索的最小查询长度：太短的词（如 "ip"）会命中一大片，噪声大于价值 */
@@ -1071,11 +1078,35 @@ const INDEXED_TOPICS: Array<{ entry: VrpTopicEntry; keys: string[]; haystack: st
   })
 )
 
-/** 命中方式：精确（id/别名）> 子串别名 > 正文检索 */
+// 语法中的占位符只用于定位固定命令前缀，不把用户输入编译为正则，也不推断参数已通过设备校验。
+const COMMAND_INDEX = VRP_TOPICS.flatMap(entry => entry.commands.flatMap(command => {
+  const parts = command.syntax.toLowerCase().split(/\s+(?:\/|\|)\s+(?=display\s|ping\s)/)
+  return parts.map(syntax => {
+    const prefix = syntax.split(/\s+(?:\[|<|→)/, 1)[0]!.trim()
+    return { entry, command, prefix, takesArgs: prefix !== syntax, example: command.example?.toLowerCase() }
+  })
+}))
+
+function commandMatch(query: string): LookupOutcome | undefined {
+  const hits = COMMAND_INDEX.flatMap(row => {
+    // 完整语法和例句优先，其次选择最长的固定前缀，避免把所有 display 都导向一个主题。
+    const score = query === row.example || query === row.prefix ? query.length + 1 :
+      row.takesArgs && row.prefix.includes(' ') && query.startsWith(row.prefix + ' ') ? row.prefix.length : 0
+    return score ? [{ ...row, score }] : []
+  }).sort((a, b) => b.score - a.score)
+  const first = hits[0]
+  if (!first) return undefined
+  const matchedCommands = [...new Set(hits.filter(h => h.entry === first.entry && h.score === first.score).map(h => h.command))]
+  return { matched: true, entry: first.entry, matchedBy: 'content', matchedCommands }
+}
+
+/** 命中方式：精确（id/别名/错误码）> 命令语法 > 子串别名与正文检索 */
 export type VrpMatchKind = 'exact' | 'alias' | 'content'
 
 export interface LookupOutcome {
   matched: boolean
+  matchedCommands?: VrpCommandFact[]
+  diagnosis?: VrpErrorGuide
   /** 命中的主题（matched=false 时为 undefined） */
   entry?: VrpTopicEntry
   /**
@@ -1103,22 +1134,37 @@ export interface LookupOutcome {
  * 三级都失败时返回可用清单，让模型换个词重查，而不是空手而归。
  */
 export function lookupVrpTopic(rawTopic: string): LookupOutcome {
-  const q = normalizeTopic(rawTopic)
+  // 支持直接粘贴带设备提示符、管道过滤条件和进程号的命令。
+  const text = rawTopic.normalize('NFKC').trim().toLowerCase()
+    .replace(/^(?:<[^>\r\n]+>|\[[^\]\r\n]+\])\s*/, '').replace(/\s+/g, ' ')
+  const query = text.replace(/^(display\s+[^|]+?)\s*\|.*$/, '$1').trim()
+    .replace(/^display ospf \d+ (peer|routing)\b/, 'display ospf $1')
+  const q = normalizeTopic(query)
   if (!q) return { matched: false, available: listTopics() }
 
   // 1) 精确
+  const diagnosis = explainVrpError(query.toUpperCase().replace(/[ -]+/g, '_'))?.guide
+  if (diagnosis) {
+    return { matched: true, entry: VRP_TOPICS.find(t => t.id === 'error_ref')!, matchedBy: 'exact', diagnosis }
+  }
   for (const { entry, keys } of INDEXED_TOPICS) {
     if (keys.includes(q)) return { matched: true, entry, matchedBy: 'exact' }
   }
+  if (q.length < 2 || !/[a-z0-9\u3400-\u9fff]/i.test(q)) return { matched: false, available: listTopics() }
+  const command = commandMatch(query)
+  if (command) return command
 
   // 2) 别名子串 + 正文检索，取匹配长度最大者
   const candidates: Array<{ entry: VrpTopicEntry; score: number; kind: VrpMatchKind }> = []
+  const words = new Set(query.split(/[^a-z0-9]+/))
   for (const { entry, keys } of INDEXED_TOPICS) {
     for (const k of keys) {
       if (!k) continue
       // 查询词包含更长的别名 = 命中更具体（「三层交换」命中「三层交换」而非「交换」）
       // 反之别名比查询词长时，能确定的信息量就是查询词本身（「dhcp」命中「dhcp中继」）
-      const score = q.includes(k) ? k.length : k.includes(q) ? q.length : 0
+      // 短协议名必须是完整单词，避免 trip → RIP、native → NAT、shipping → ping。
+      const whole = !/^[a-z]{2,5}$/.test(k) || words.has(k)
+      const score = q.includes(k) && whole ? k.length : k.includes(q) ? q.length : 0
       if (score > 0) candidates.push({ entry, score, kind: 'alias' })
     }
   }
@@ -1132,7 +1178,12 @@ export function lookupVrpTopic(rawTopic: string): LookupOutcome {
   for (const c of candidates) {
     if (!best || c.score > best.score) best = c
   }
-  if (best) return { matched: true, entry: best.entry, matchedBy: best.kind }
+  if (best) {
+    const matchedCommands = best.entry.commands.filter(c =>
+      [c.syntax, c.example].some(s => s && normalizeTopic(s).includes(q)))
+    return { matched: true, entry: best.entry, matchedBy: best.kind,
+      ...(matchedCommands.length ? { matchedCommands } : {}) }
+  }
 
   return { matched: false, available: listTopics() }
 }

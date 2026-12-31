@@ -13,7 +13,7 @@
  * dev 下 `@vitejs/plugin-react` 会往 HTML 注入内联 preamble 脚本，静态 meta 的
  * `script-src 'self'` 会把它拦掉 → HMR 直接失效。见 `electron.vite.config.ts` 的注入插件。
  */
-export const CONTENT_SECURITY_POLICY = [
+export const META_CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   "script-src 'self'",
   "style-src 'self' 'unsafe-inline'",
@@ -22,6 +22,8 @@ export const CONTENT_SECURITY_POLICY = [
   "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'self'",
-  "form-action 'none'",
-  "frame-ancestors 'none'"
+  "form-action 'none'"
 ].join('; ')
+
+// Chromium 只在响应头中接受 frame-ancestors，写进 meta 会被忽略并产生控制台错误。
+export const CONTENT_SECURITY_POLICY = META_CONTENT_SECURITY_POLICY + "; frame-ancestors 'none'"

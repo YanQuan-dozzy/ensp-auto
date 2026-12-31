@@ -50,6 +50,12 @@ const NOTIFY_COALESCE_MS = 60
  */
 const INDEX_PERSIST_DEBOUNCE_MS = 600
 
+// 同一进程共用退出钩子，只保留尚有待写索引的实例。
+const pendingIndexes = new Set<SessionTreeStore>()
+function flushPendingIndexes(): void {
+  for (const store of pendingIndexes) store.flushIndex()
+}
+
 /**
  * M1/D8（PERF-MEM-REVIEW-2026-09-29 §三）：`cache` 里最多留几棵树。
  *
@@ -63,6 +69,26 @@ const INDEX_PERSIST_DEBOUNCE_MS = 600
  * `tree-*.jsonl` 重新解析出来，不丢任何数据。
  */
 const CACHE_MAX_TREES = 8
+
+/** 先建一次父子索引，再迭代遍历。长链不会耗尽调用栈，损坏的循环引用也只访问一次。 */
+function branchIds(nodes: SessionNode[], head: string): Set<string> {
+  const children = new Map<string, string[]>()
+  for (const { id, parentId } of nodes) {
+    if (!parentId) continue
+    const group = children.get(parentId)
+    if (group) group.push(id)
+    else children.set(parentId, [id])
+  }
+  const seen = new Set<string>()
+  const stack = [head]
+  while (stack.length) {
+    const id = stack.pop()!
+    if (seen.has(id)) continue
+    seen.add(id)
+    for (const child of children.get(id) ?? []) stack.push(child)
+  }
+  return seen
+}
 
 /**
  * 索引条目的形状判定（N44）：只要求 id 存在，其余字段在归一化阶段补齐。
@@ -80,6 +106,8 @@ export class SessionTreeStore {
   private index: Map<string, SessionNodeMeta> = new Map()
   /** rootId → 已加载的节点数组（惰性，按 LRU 上界，见 CACHE_MAX_TREES） */
   private cache = new Map<string, SessionNode[]>()
+  /** 上次退出时日志尾行未写完或缺换行。下次追加前先恢复完整行边界。 */
+  private incompleteTail = new Set<string>()
   /** nodeId → rootId（追加时定位所属会话） */
   private owner = new Map<string, string>()
   /** N19：列表广播的待发定时器（合流用，见 notify） */
@@ -92,16 +120,7 @@ export class SessionTreeStore {
   constructor(private readonly opts: SessionTreeStoreOptions) {
     fs.mkdirSync(opts.dir, { recursive: true })
     this.loadIndex()
-    // D1：去抖落盘必须在进程退出前冲掉，否则「最后一批节点」只有 jsonl 没有索引条目
-    //（表现为会话列表里的 nodeCount 停在旧值，排序位置也不对）。
-    // 只挂一次、且 unref 掉以免拖住退出。
-    this.onExit = (): void => {
-      if (this.indexDirty) this.flushIndex()
-    }
-    process.once('beforeExit', this.onExit)
   }
-
-  private readonly onExit: () => void
 
   private indexFile(): string {
     return path.join(this.opts.dir, 'sessions-index.json')
@@ -123,6 +142,7 @@ export class SessionTreeStore {
       this.treeFile(rootId),
       nodes.map((n) => JSON.stringify(n)).join('\n') + '\n'
     )
+    this.incompleteTail.delete(rootId)
   }
 
   private loadIndex(): void {
@@ -190,8 +210,16 @@ export class SessionTreeStore {
     // 索引一天被写上百次，却从来不是「读不出来就丢数据」的那一类。
     // 快照正文 / 拓扑 / 设置仍然保持 fsync。
     atomicWriteJsonSync(this.indexFile(), data, { fsync: false })
-    // 落盘成功了，pending 的那批变更已经进磁盘
+    this.cancelIndexPersist()
+  }
+
+  private cancelIndexPersist(): void {
+    if (this.indexTimer) clearTimeout(this.indexTimer)
+    this.indexTimer = null
     this.indexDirty = false
+    if (pendingIndexes.delete(this) && pendingIndexes.size === 0) {
+      process.removeListener('beforeExit', flushPendingIndexes)
+    }
   }
 
   /**
@@ -202,6 +230,8 @@ export class SessionTreeStore {
    * 只是把「同步写」换成「排一次延迟写」。
    */
   private scheduleIndexPersist(): void {
+    if (pendingIndexes.size === 0) process.once('beforeExit', flushPendingIndexes)
+    pendingIndexes.add(this)
     this.indexDirty = true
     if (this.indexTimer) return
     this.indexTimer = setTimeout(() => {
@@ -220,9 +250,10 @@ export class SessionTreeStore {
    */
   flushIndex(): void {
     if (!this.indexDirty) return
+    // 数据目录已被整体删除时不重建孤立的索引文件。
+    if (!fs.existsSync(this.opts.dir)) return this.cancelIndexPersist()
     try {
       this.persistIndex()
-      this.indexDirty = false
     } catch (e) {
       console.warn(`[session-tree] 会话索引落盘失败（下次变更时重试）：${this.indexFile()}`, e)
     }
@@ -245,6 +276,7 @@ export class SessionTreeStore {
     const rootId = oldest.value
     const nodes = this.cache.get(rootId)
     this.cache.delete(rootId)
+    this.incompleteTail.delete(rootId)
     for (const n of nodes ?? []) this.owner.delete(n.id)
   }
 
@@ -293,30 +325,28 @@ export class SessionTreeStore {
     let badLines = 0
     let firstBadIndex = -1
     let lastValidIndex = -1
-    try {
-      if (fs.existsSync(this.treeFile(rootId))) {
-        const lines = fs.readFileSync(this.treeFile(rootId), 'utf8').split('\n')
-        for (let i = 0; i < lines.length; i++) {
-          const line = lines[i]!
-          if (!line.trim()) continue
-          try {
-            const node = JSON.parse(line) as SessionNode
-            if (node && typeof node.id === 'string') {
-              nodes.push(node)
-              this.owner.set(node.id, rootId)
-              lastValidIndex = i
-              continue
-            }
-          } catch {
-            /* 落到下面统一按坏行计数 */
+    if (fs.existsSync(this.treeFile(rootId))) {
+      const raw = fs.readFileSync(this.treeFile(rootId), 'utf8')
+      const lines = raw.split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!
+        if (!line.trim()) continue
+        try {
+          const node = JSON.parse(line) as SessionNode
+          if (node && typeof node.id === 'string') {
+            nodes.push(node)
+            this.owner.set(node.id, rootId)
+            lastValidIndex = i
+            continue
           }
-          // JSON 解析失败，或解析出来不是会话节点（缺 id）—— 两者都算坏行
-          badLines += 1
-          if (firstBadIndex < 0) firstBadIndex = i
+        } catch {
+          /* 落到下面统一按坏行计数 */
         }
+        // JSON 解析失败，或解析出来不是会话节点（缺 id）—— 两者都算坏行
+        badLines += 1
+        if (firstBadIndex < 0) firstBadIndex = i
       }
-    } catch {
-      /* 读失败视为空，下次写入重建 */
+      if (!raw.endsWith('\n') || firstBadIndex > lastValidIndex) this.incompleteTail.add(rootId)
     }
     this.cache.set(rootId, nodes)
     this.evictOldest()
@@ -365,13 +395,13 @@ export class SessionTreeStore {
 
   // ———————————————————— 写 ————————————————————
 
-  /** 新建会话：root 节点（role=user，内容=标题） */
-  createRoot(title: string): SessionNode {
+  /** 列表标题可以截断，首条指令必须完整保留，供回放与重新生成使用。 */
+  createRoot(title: string, content = title): SessionNode {
     const root: SessionNode = {
       id: `s-${randomUUID().slice(0, 8)}`,
       parentId: null,
       role: 'user',
-      content: title,
+      content,
       title,
       createdAt: Date.now()
     }
@@ -387,7 +417,17 @@ export class SessionTreeStore {
       // 若进程在这一刻崩了，重启后确实应该提示续跑（用户刚下的指令还没执行）。
       resumable: true
     }
+    const file = this.treeFile(root.id)
+    if (this.index.has(root.id) || fs.existsSync(file)) throw new Error('会话 ID 冲突，请重试')
+    this.writeTree(root.id, [root])
     this.index.set(root.id, meta)
+    try {
+      this.persistIndex()
+    } catch (e) {
+      this.index.delete(root.id)
+      fs.rmSync(file, { force: true })
+      throw e
+    }
     this.cache.set(root.id, [root])
     this.owner.set(root.id, root.id)
     // M1/D8：新建会话也要受 LRU 上界约束 —— 只在 `tree()` 的惰性加载路径淘汰的话，
@@ -395,16 +435,22 @@ export class SessionTreeStore {
     // 数十个会话不重启就是数十棵常驻），而那正是本条目要堵的那类无界驻留。
     // 刚 set 进去的这棵在队尾，不会被自己挤掉。
     this.evictOldest()
-    this.persistIndex()
-    this.appendLine(root.id, root)
     this.notify()
     return root
   }
 
   /** 在指定父节点下追加一条消息节点 */
-  append(parentId: string, node: Omit<SessionNode, 'parentId' | 'createdAt'> & { createdAt?: number }): SessionNode {
+  append(
+    parentId: string,
+    node: Omit<SessionNode, 'parentId' | 'createdAt'> & { createdAt?: number },
+    expectedRootId?: string
+  ): SessionNode {
+    // 长任务期间浏览其他历史可能淘汰当前树。按明确的根重新载入，禁止跨会话追加。
+    if (expectedRootId && !this.cache.has(expectedRootId) && this.index.has(expectedRootId)) {
+      this.tree(expectedRootId)
+    }
     const rootId = this.owner.get(parentId)
-    if (!rootId) throw new Error(`未知父节点：${parentId}`)
+    if (!rootId || (expectedRootId && expectedRootId !== rootId)) throw new Error(`未知父节点：${parentId}`)
     const full: SessionNode = {
       id: node.id,
       parentId,
@@ -413,13 +459,17 @@ export class SessionTreeStore {
       ...(node.toolCall ? { toolCall: node.toolCall } : {}),
       createdAt: node.createdAt ?? Date.now()
     }
-    this.tree(rootId).push(full)
+    const nodes = this.tree(rootId)
+    // 先写正文。失败时不发布一个仅存在于内存的节点，也不推进索引。
+    if (this.incompleteTail.has(rootId)) this.writeTree(rootId, [...nodes, full])
+    else this.appendLine(rootId, full)
+    nodes.push(full)
     this.owner.set(full.id, rootId)
 
     const meta = this.index.get(rootId)
     if (meta) {
       meta.updatedAt = full.createdAt
-      meta.nodeCount += 1
+      meta.nodeCount = nodes.length
       // v2.8：有新节点进说明任务在推进 → 重新标记为「未收尾」。
       // 不能只在 createRoot 时置 true：用户续跑完一个会话、并把它标成了
       // 「已收尾」，若后续再发一条新指令（新节点入树），它又变成未收尾了。
@@ -432,7 +482,6 @@ export class SessionTreeStore {
       //（nodeCount 会在下次任意一次落盘时补齐；即使一直失败，list() 仍用内存值）。
       this.scheduleIndexPersist()
     }
-    this.appendLine(rootId, full)
     this.notify()
     return full
   }
@@ -467,17 +516,19 @@ export class SessionTreeStore {
     return [...this.tree(rootId)]
   }
 
-  /** 从 nodeId 到 root 的祖先链（含 nodeId 自身，根在前） */
-  pathTo(rootId: string, nodeId: string): SessionNode[] {
+  /** 从指定节点（默认最新节点）到 root 的祖先链，根在前。 */
+  pathTo(rootId: string, nodeId?: string): SessionNode[] {
     const tree = this.tree(rootId)
-    const byId = new Map(tree.map((n) => [n.id, n]))
+    const byId = new Map<string, SessionNode>()
+    for (const n of tree) byId.set(n.id, n)
     const path: SessionNode[] = []
-    let cur: SessionNode | undefined = byId.get(nodeId)
+    let cur = nodeId ? byId.get(nodeId) : tree.at(-1)
     while (cur) {
-      path.unshift(cur)
+      path.push(cur)
+      byId.delete(cur.id)
       cur = cur.parentId ? byId.get(cur.parentId) : undefined
     }
-    return path
+    return path.reverse()
   }
 
   childrenOf(rootId: string, nodeId: string): SessionNode[] {
@@ -492,21 +543,9 @@ export class SessionTreeStore {
    */
   subtree(rootId: string, nodeId: string): SessionNode[] {
     const nodes = this.tree(rootId)
-    const byParent = new Map<string, SessionNode[]>()
-    for (const n of nodes) {
-      if (!n.parentId) continue
-      const list = byParent.get(n.parentId) ?? []
-      list.push(n)
-      byParent.set(n.parentId, list)
-    }
-    const head = nodes.find((n) => n.id === nodeId)
-    if (!head) return []
-    const out: SessionNode[] = []
-    const walk = (n: SessionNode): void => {
-      out.push(n)
-      for (const c of byParent.get(n.id) ?? []) walk(c)
-    }
-    walk(head)
+    if (!nodes.some((n) => n.id === nodeId)) return []
+    const ids = branchIds(nodes, nodeId)
+    const out = nodes.filter((n) => ids.has(n.id))
     return out.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   }
 
@@ -624,21 +663,27 @@ export class SessionTreeStore {
    * 同一 user 节点重复收尾（重走/重试后同节点再跑）以最后一次为准 —— 与界面上
    * 「一轮一张收尾卡」的直觉一致。
    *
-   * 写失败静默吞掉：收尾信息是锦上添花，不能让它把任务收尾本身拖垮。
+   * 宿主同时提交尾节点时，写入失败交由调用方反馈。只补记历史卡片时允许失败。
    */
-  recordTurnFinish(rootId: string, userNodeId: string, record: TurnFinishRecord): void {
+  recordTurnFinish(rootId: string, userNodeId: string, record: TurnFinishRecord, doneNodeId?: string): void {
     const meta = this.index.get(rootId)
     if (!meta) return
     const nodes = this.tree(rootId)
     const root = nodes[0]
     if (!root || root.id !== rootId) return
-    root.turnFinishes = { ...(root.turnFinishes ?? {}), [userNodeId]: record }
+    const next = { ...root, turnFinishes: { ...root.turnFinishes, [userNodeId]: record } }
+    // 宿主写完最后一条正文和工具结果后才知道真实尾节点。与收尾卡合并为一次重写。
+    if (doneNodeId !== undefined) next.lastDoneNodeId = doneNodeId
     try {
-      this.writeTree(rootId, nodes)
-    } catch {
+      this.writeTree(rootId, [next, ...nodes.slice(1)])
+    } catch (e) {
+      if (doneNodeId !== undefined) throw e
       return
     }
-    this.persistIndex()
+    Object.assign(root, next)
+    if (doneNodeId !== undefined) meta.resumable = false
+    this.scheduleIndexPersist()
+    this.flushIndex()
     this.notify()
   }
 
@@ -705,15 +750,12 @@ export class SessionTreeStore {
   deleteSession(rootId: string): boolean {
     const meta = this.index.get(rootId)
     if (!meta) return false
-    // 先解析一次拿到全部节点，把 owner 引用清干净（否则孤儿 nodeId 还能定位到这个 root）
-    for (const n of this.tree(rootId)) this.owner.delete(n.id)
+    // 未缓存的树没有 owner 引用，无需为了删除而解析整份日志。
+    fs.rmSync(this.treeFile(rootId), { force: true })
+    for (const n of this.cache.get(rootId) ?? []) this.owner.delete(n.id)
     this.index.delete(rootId)
     this.cache.delete(rootId)
-    try {
-      fs.rmSync(this.treeFile(rootId), { force: true })
-    } catch {
-      /* 文件被占用等：内存已删，下次写入重建 */
-    }
+    this.incompleteTail.delete(rootId)
     this.persistIndex()
     this.notify()
     return true
@@ -755,21 +797,19 @@ export class SessionTreeStore {
     }
 
     // 收集待删集合：节点自身（除非 keepSelf）+ 全部后代
-    const doomed = new Set<string>()
-    const collect = (id: string, includeSelf: boolean): void => {
-      if (includeSelf) doomed.add(id)
-      for (const n of nodes) {
-        if (n.parentId === id && !doomed.has(n.id)) collect(n.id, true)
-      }
-    }
-    collect(nodeId, !opts?.keepSelf)
+    const doomed = branchIds(nodes, nodeId)
+    if (opts?.keepSelf) doomed.delete(nodeId)
+    if (doomed.has(rootId)) throw new Error('不能删除会话根节点')
 
     const remaining = nodes.filter((n) => !doomed.has(n.id))
     const newTailId =
       opts?.keepSelf ? nodeId : (remaining.find((n) => n.id === target.parentId)?.id ?? null)
 
     // lastDoneNodeId 悬挂修正：指向被删节点 → 改指新尾部（新尾部是 root 或不存在则删字段）
-    const root = remaining.find((n) => n.parentId === null)
+    const rootIndex = remaining.findIndex((n) => n.parentId === null)
+    // 只复制会被改写的根，原子写失败时原树和索引都保持不变。
+    const root = rootIndex >= 0 ? { ...remaining[rootIndex]! } : undefined
+    if (root) remaining[rootIndex] = root
     if (root?.lastDoneNodeId && doomed.has(root.lastDoneNodeId)) {
       if (newTailId && newTailId !== root.id) root.lastDoneNodeId = newTailId
       else delete root.lastDoneNodeId
@@ -797,14 +837,12 @@ export class SessionTreeStore {
       }
     }
 
-    // 内存三张表同步
+    this.writeTree(rootId, remaining)
     for (const id of doomed) this.owner.delete(id)
     this.cache.set(rootId, remaining)
-    meta.nodeCount = Math.max(1, meta.nodeCount - doomed.size)
+    meta.nodeCount = remaining.length
     meta.updatedAt = Date.now()
 
-    // 落盘：jsonl 整份重写 + 索引原子写
-    this.writeTree(rootId, remaining)
     this.persistIndex()
     this.notify()
     return { removed: doomed.size, newTailId }
@@ -838,6 +876,8 @@ export class SessionTreeStore {
     }
     this.index.clear()
     this.cache.clear()
+    this.incompleteTail.clear()
+    this.cancelIndexPersist()
     this.owner.clear()
     this.notify()
     return removed

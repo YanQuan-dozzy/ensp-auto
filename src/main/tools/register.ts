@@ -51,14 +51,14 @@ export const registerDevice: ToolSpec<{ port: number; name?: string }> = {
       )
     }
     try {
-      const device = await ctx.sessions.connect(port, args.name)
+      const device = await ctx.sessions.connect(port, args.name, ctx.signal)
       if (args.name?.trim()) {
         const renamed = ctx.sessions.rename(device.id, args.name.trim())
         device.name = renamed?.name ?? device.name
       }
       return ok(device, { ms: Date.now() - t0, deviceId: device.id })
     } catch (e) {
-      return fail('NOT_CONNECTED', `注册失败：${(e as Error).message}`, { ms: Date.now() - t0 })
+      return fail(ctx.signal?.aborted ? 'ABORTED' : 'NOT_CONNECTED', `注册失败：${(e as Error).message}`, { ms: Date.now() - t0 })
     }
   }
 }
@@ -113,15 +113,17 @@ export const autoDiscoverDevices: ToolSpec<{ start?: number; end?: number }> = {
     const registered: Array<Record<string, unknown>> = []
     const errors: Array<Record<string, unknown>> = []
     for (const d of found) {
-      const name = `Device-${d.port}`
+      if (ctx.signal?.aborted) break
       try {
-        const device = await ctx.sessions.connect(d.port, name)
+        let device = await ctx.sessions.connect(d.port, undefined, ctx.signal)
         // 探测型号，让别名更可读（失败不阻塞）
         try {
-          await ctx.sessions.probeDevice(device.id)
+          device = (await ctx.sessions.probeDevice(device.id, ctx.signal)) ?? device
         } catch {
           /* 型号探测失败不影响注册 */
         }
+        if (ctx.signal?.aborted) break
+        if (!ctx.sessions.get(device.id)) throw new Error('探测期间设备已断开')
         registered.push({
           deviceId: device.id,
           port: device.port,
@@ -138,6 +140,9 @@ export const autoDiscoverDevices: ToolSpec<{ start?: number; end?: number }> = {
       }
     }
 
+    if (ctx.signal?.aborted) {
+      return fail('ABORTED', `注册已中止，已登记 ${registered.length} 台设备`, { ms: Date.now() - t0 })
+    }
     if (registered.length === 0 && errors.length) {
       return ok(
         {

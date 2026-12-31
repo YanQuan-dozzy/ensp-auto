@@ -1,4 +1,5 @@
 import type { CommandResult, ViewKind } from '@shared/types'
+import { asEvidence } from '../verify/evidence'
 
 /**
  * 视图导航（v2.24）—— 「把设备带到某个视图」这件事的唯一实现。
@@ -71,7 +72,7 @@ export async function ensureSystemView(
   let last: CommandResult | null = null
 
   if (session.view && session.view !== 'user') {
-    const back = await session.exec('return', opts)
+    const back = asEvidence(await session.exec('return', opts))
     commands.push('return')
     last = back
     if (!back.ok) {
@@ -85,28 +86,35 @@ export async function ensureSystemView(
     }
   }
 
-  const sys = await session.exec('system-view', opts)
+  const sys = asEvidence(await session.exec('system-view', opts))
   commands.push('system-view')
   last = sys
   if (sys.ok) return { ok: true, commands, last }
 
   if (sys.errorCode === 'UNRECOGNIZED') {
     // 跟踪滞后：设备已在系统/子视图 → 退回用户视图再进一次
-    const back = await session.exec('return', opts)
+    const back = asEvidence(await session.exec('return', opts))
     commands.push('return')
     last = back
-    if (back.ok) {
-      const retry = await session.exec('system-view', opts)
-      commands.push('system-view')
-      last = retry
-      if (retry.ok) return { ok: true, commands, last, stale: true }
+    if (!back.ok) {
       return {
         ok: false,
         commands,
         last,
-        error: retry.error ?? '无法进入系统视图',
-        ...(retry.errorCode ? { errorCode: retry.errorCode } : {})
+        error: back.error ?? '无法退回到用户视图',
+        ...(back.errorCode ? { errorCode: back.errorCode } : {})
       }
+    }
+    const retry = asEvidence(await session.exec('system-view', opts))
+    commands.push('system-view')
+    last = retry
+    if (retry.ok) return { ok: true, commands, last, stale: true }
+    return {
+      ok: false,
+      commands,
+      last,
+      error: retry.error ?? '无法进入系统视图',
+      ...(retry.errorCode ? { errorCode: retry.errorCode } : {})
     }
   }
 
@@ -135,7 +143,7 @@ export async function ensureUserView(
 ): Promise<NavOutcome> {
   if (session.view === 'user') return { ok: true, commands: [], last: null }
 
-  const back = await session.exec('return', optsOf(signal))
+  const back = asEvidence(await session.exec('return', optsOf(signal)))
   const commands = ['return']
   if (back.ok) return { ok: true, commands, last: back }
   if (back.errorCode === 'UNRECOGNIZED') {
@@ -160,7 +168,7 @@ export async function enterInterfaceView(
   if (!sys.ok) return sys
 
   const cmd = `interface ${interfaceName}`
-  const r = await session.exec(cmd, optsOf(signal))
+  const r = asEvidence(await session.exec(cmd, optsOf(signal)))
   const commands = [...sys.commands, cmd]
   if (!r.ok) {
     return {

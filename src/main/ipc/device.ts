@@ -157,10 +157,8 @@ export function registerDeviceIpc(services: Services, emit: EmitFn): void {
    * 连接握手期间的 banner / 提示符 / 探针输出就永远看不到。
    */
   ipcMain.handle(INVOKE.terminalBuffer, async (_e, args: { deviceId?: string }) => {
-    const snap = services.sessions.terminalBuffer(requireDeviceId(args?.deviceId))
-    const last = snap.segments[snap.segments.length - 1]
-    // encoding 必须随快照回传：这些是**原始字节**，不带上编码渲染层就没法解成文本
-    return { segments: snap.segments, encoding: snap.encoding, seq: last ? last.seq : 0 }
+    // 清屏后缓冲虽为空，仍需返回最后的序号，防止迟到的事件重新画出旧数据。
+    return services.sessions.terminalBuffer(requireDeviceId(args?.deviceId))
   })
 
   ipcMain.handle(INVOKE.terminalClear, async (_e, args: { deviceId?: string }) => {
@@ -168,7 +166,7 @@ export function registerDeviceIpc(services: Services, emit: EmitFn): void {
     const cleared = services.sessions.clearTerminal(deviceId)
     // 清屏要两手都做：主进程清回放缓冲（否则切走再切回内容会「复活」），
     // 渲染层清 xterm 画面（xterm 只在渲染层，主进程碰不到）
-    emit(EVENT.terminalClear, { deviceId })
+    emit(EVENT.terminalClear, { deviceId, seq: services.sessions.terminalBuffer(deviceId).seq })
     return cleared
   })
 }

@@ -1,5 +1,6 @@
 import {
-  Fragment,
+  lazy,
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -18,7 +19,6 @@ import { formatBytes, kindLabel } from '@shared/attachments'
 import { blockedImagesForSend } from '@shared/image-attach'
 import { ALL_PROVIDERS } from '@shared/providers'
 import { pickRandomGoals, QUICK_PROMPT_COUNT } from '@shared/goals'
-import { McpDialog } from './McpDialog'
 import { ModelQuickPanel } from './ModelQuickPanel'
 import { CopyButton, copyText } from './clipboard'
 import { MarkdownView } from './MarkdownView'
@@ -84,6 +84,7 @@ import { describeToolSummary } from '@shared/tool-summary'
  * 展开的块在父组件重渲染时反复拉回收起态。
  */
 const COLLAPSED_SIGNAL: CollapseSignal = { epoch: 0, open: false }
+const McpDialog = lazy(() => import('./McpDialog').then((m) => ({ default: m.McpDialog })))
 
 /**
  * 「上次中断」横幅上的时间：今天只给时分，更早补上日期。
@@ -115,10 +116,8 @@ function shortDateTime(ts: number): string {
 
 export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }): ReactNode {
   const messages = useApp((s) => s.messages)
-  // R3：流式中的那条 assistant 正文单独订阅（不进 messages）。
-  // 它挂在消息流末尾，渲染时作为一条**虚拟段**并进去 —— 于是整段流式输出
-  // 期间 `messages` 引用不变，下面的四趟 O(n) 管线与 MarkdownView 的 memo 全部命中。
-  const streamingText = useApp((s) => s.streamingText)
+  // 面板只关心正文开始和结束。每次追加的文字交给最后一轮单独订阅。
+  const streaming = useApp((s) => !!s.streamingText?.trimStart())
   const running = useApp((s) => s.agentRunning)
   const runtime = useApp((s) => s.agentRuntime)
   const hasApiKey = useApp((s) => s.hasApiKey)
@@ -288,7 +287,7 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
    * 但只有一帧一次、且不与别的读交替）。
    */
   const followRaf = useRef<number | null>(null)
-  const scheduleFollow = (): void => {
+  const scheduleFollow = useCallback((): void => {
     if (followRaf.current !== null) return
     followRaf.current = requestAnimationFrame(() => {
       followRaf.current = null
@@ -296,10 +295,16 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
       if (!el || !stickToBottom.current) return
       el.scrollTop = el.scrollHeight
     })
-  }
+  }, [])
+  const onStreamUpdate = useCallback(() => {
+    if (stickToBottom.current) scheduleFollow()
+    else setHasNewBelow(true)
+  }, [scheduleFollow])
   useEffect(
     () => () => {
+      if (quickTimer.current !== null) window.clearTimeout(quickTimer.current)
       if (followRaf.current !== null) cancelAnimationFrame(followRaf.current)
+      followRaf.current = null
     },
     []
   )
@@ -327,7 +332,15 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
       // 视野之外多了新内容 → 亮出「有新内容」提示
       setHasNewBelow(true)
     }
-  }, [messages, running, tab])
+    // Markdown 延迟加载后末段高度可能变化；只跟随已经贴底的用户。
+    const tail = streamRef.current?.lastElementChild
+    if (!tail) return
+    const observer = new ResizeObserver(() => {
+      if (stickToBottom.current) scheduleFollow()
+    })
+    observer.observe(tail)
+    return () => observer.disconnect()
+  }, [messages, running, tab, streaming, scheduleFollow])
 
   /**
    * v2.9：消息切段。
@@ -347,132 +360,23 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
     return next
   }, [messages])
 
-  /**
-   * R3：把 `streamingText` 作为一条**虚拟 assistant 段**挂在末尾。
-   *
-   * 为什么要虚拟段而不是直接 push 进 `messages`：`messages` 一换引用，
-   * 上面那个 useMemo 就整个重跑（`dropEmptyMessages` 遍历 + 分配新数组、
-   * `hoistTrailingThinking`、`groupMessages` 重建 size=n 的 Map）。
-   * 单独拼在管线**之后**，`segments` 就能在整段流式期间保持同一引用。
-   *
-   * 段 id 用固定常量而不是 `nextId()`：它是「本轮正在流式的那一条」的身份，
-   * 整段流式期间必须保持不变，否则 React 会把它当成一条新消息反复重建。
-   */
-  const STREAM_SEG_ID = 'm-streaming'
-  const liveSegments = useMemo<Segment[]>(() => {
-    if (!streamingText || !streamingText.trim()) return segments
-    return [...segments, { kind: 'assistant', id: STREAM_SEG_ID, text: streamingText }]
-  }, [segments, streamingText])
-
-  /**
-   * v2.13：本轮收尾锚点（回答 / 收尾卡的结构判定）。
-   *
-   * v2.19：判定下沉到**轮**粒度 —— 渲染不再只看「最后一条 user 之后」，
-   * 而是每轮各判各的。于是历史轮次的收尾行（含耗时 / 用量 / 模型）也能正确挂到
-   * 它自己的回答上，而不是整条流只认最后一张（旧实现里前几轮的收尾卡会被丢掉）。
-   * 旧实现的两个坑（轮内最后一条日常信息被当成回答、收尾卡张冠李戴）
-   * 在每轮内部由同一条规则挡住，见 `resolveTurnBoundary`。
-   *
-   * R3：改用带前缀复用的版本（`splitTurnsReusing`）—— 流式期间只有最后一轮在长，
-   * 前面的轮直接复用同一个 `TurnSlice` 对象，`turn.body` 引用不变。
-   */
   const turnsRef = useRef<TurnSlice[]>([])
   const turns = useMemo(() => {
-    const next = splitTurnsReusing(liveSegments, turnsRef.current)
+    const next = splitTurnsReusing(segments, turnsRef.current)
     turnsRef.current = next
     return next
-  }, [liveSegments])
+  }, [segments])
 
-  /**
-   * R3/R5（PERF-MEM-REVIEW-2026-09-29 §三 + §五）：把「每轮渲染」整段搬进 useMemo。
-   *
-   * 原来这段是写在 JSX 的 IIFE 里，等于**每次渲染**（含每个流式 delta）都重跑：
-   * ① 每轮一次 `resolveTurnBoundary(turn.body)` —— 从尾部倒扫的 O(段数)，20 轮就是
-   *    每 token 20 趟；
-   * ② 每轮一次 `turn.body.map(...)` 新建 React 元素数组 ——
-   *    这个数组作为 `process` prop 传给 memo 化的 `FinalResponseView`，
-   *    **每次都是新引用 ⇒ 那一轮的 memo 100% 失效**。
-   *    N16 当初的优化只覆盖了「折叠的轮」（`process={null}`，引用稳定），
-   *    「用户手动展开过的历史轮」一直漏在优化之外（R5）。
-   *
-   * 搬进 useMemo 后依赖只有 `turns` 与 `turnCollapse`：
-   * R3 让 `turns` 在整段流式期间只有**最后一轮**变引用（`splitTurnsReusing`），
-   * 于是 memo 内部再按 `turn.body` 引用跳过未变的轮 —— 展开着的历史轮也重新吃到 memo。
-   */
-  const renderedTurns = useMemo(() => {
-    return turns.map((turn) => {
-      // 每轮各判各的收尾锚点：回答 = 本轮最后一次说话且之后再无工具调用
-      const { replyIdx, tailIdx } = resolveTurnBoundary(turn.body)
-      const replySeg = replyIdx >= 0 ? turn.body[replyIdx] : undefined
-      const reply = replySeg && replySeg.kind === 'assistant' ? replySeg : undefined
-      const tailSeg = tailIdx >= 0 ? turn.body[tailIdx] : undefined
-      const turnEnd = tailSeg && tailSeg.kind === 'finish' ? tailSeg : undefined
-
-      const sig = turnCollapse[turn.key] ?? COLLAPSED_SIGNAL
-      /**
-       * v2.19：**已收尾的轮，过程整体收起** —— 只留「收尾行 + 最终回答」。
-       *
-       * 判据是"这一轮有没有收尾卡"，不是"它是不是最后一轮"：
-       * 正在执行的那一轮没有收尾卡 → 过程照常平铺可见（收起等于把
-       * 「正在干什么」藏起来，用户会以为卡死）；一旦收尾卡到达，
-       * 过程即刻收成一行，点收尾行才铺开 —— 与参考图的观感一致。
-       */
-      const folded = turnEnd !== undefined && !sig.open
-
-      /**
-       * 过程段：本轮 body 里除「回答」与「收尾卡」之外的全部段，保持事件顺序。
-       *
-       * **N16：折叠的轮根本不构造这段**。原实现无条件 `turn.body.map(...)`，
-       * 于是一轮已收尾（= 已折叠）的历史轮，在每个流式 delta 上都要重建
-       * O(段数) 个 React 元素对象 —— 这些对象随后被 `process={null}` 丢掉，
-       * 纯浪费，而且长会话下正是掉帧的主因。折叠时不构造，展开的那一轮照旧。
-       */
-      const processNodes = folded
-        ? null
-        : turn.body.map((seg, i) => {
-            if (i === replyIdx || i === tailIdx) return null
-            if (seg.kind === 'toolGroup') {
-              return <ToolGroup key={seg.key} items={seg.items} />
-            }
-            return <MessageView key={seg.id} m={seg} />
-          })
-
-      return (
-        <Fragment key={turn.key}>
-          {turn.user ? <MessageView m={turn.user} /> : null}
-          <CollapseContext.Provider value={sig}>
-            {reply ? (
-              <FinalResponseView
-                text={reply.text}
-                {...(turnEnd ? { turnEnd } : {})}
-                {...(turnEnd ? { turnKey: turn.key, onToggleTurn: toggleTurn } : {})}
-                allOpen={sig.open}
-                msgId={reply.id}
-                process={processNodes}
-                // R1：这一条还在流 → 不喂 react-markdown（对累积全文 O(len²) 重解析）
-                streaming={reply.id === STREAM_SEG_ID}
-              />
-            ) : (
-              <>
-                {processNodes}
-                {/* 没有可挂靠的正文（失败 / 达轮次上限而结束在工具上）时，
-                    收尾行在本轮末尾单独成块 —— 信息不丢，也照样是过程开关 */}
-                {turnEnd ? (
-                  <TurnCompleteBanner
-                    m={turnEnd}
-                    turnKey={turn.key}
-                    onToggleTurn={toggleTurn}
-                    allOpen={sig.open}
-                  />
-                ) : null}
-              </>
-            )}
-          </CollapseContext.Provider>
-        </Fragment>
-      )
-    })
-    // toggleTurn 是 useCallback([]) 恒稳定，不进依赖也不会造成漏算
-  }, [turns, turnCollapse, toggleTurn])
+  const renderedTurns = useMemo(() => turns.map((turn, i) => (
+    <ConversationTurn
+      key={turn.key}
+      turn={turn}
+      signal={turnCollapse[turn.key] ?? COLLAPSED_SIGNAL}
+      toggleTurn={toggleTurn}
+      streaming={streaming && i === turns.length - 1}
+      onStreamUpdate={onStreamUpdate}
+    />
+  )), [turns, turnCollapse, toggleTurn, streaming, onStreamUpdate])
 
   const autoGrow = (): void => {
     const ta = taRef.current
@@ -674,7 +578,7 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
                     </button>
                   </>
                 ) : null}
-                <button className="btn sm" onClick={newSession} title="开始新会话（保留历史）">
+                <button className="btn sm" onClick={newSession} disabled={running} title={running ? '请先停止当前任务或等它结束' : '开始新会话（保留历史）'}>
                   <IconPlus size={12} />
                   <span className="btn-label-sm">新会话</span>
                 </button>
@@ -707,7 +611,7 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
                       title="复制整段会话（含工具调用与原始回显）为纯文本"
                       variant="button"
                     />
-                    <button className="btn sm ghost" onClick={clear} title="清空当前消息流">
+                    <button className="btn sm ghost" onClick={clear} disabled={running} title="清空当前消息流">
                       <IconTrash size={12} />
                     </button>
                   </>
@@ -754,6 +658,7 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
                 <button
                   className="btn sm primary"
                   style={{ height: 22, fontSize: 11 }}
+                  disabled={running}
                   onClick={() => void resumeSession(resumable[0]!.id)}
                 >
                   继续上次任务
@@ -1086,7 +991,11 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
         <SessionHistory onOpen={() => setTab('live')} />
       )}
 
-      {mcpOpen ? <McpDialog onClose={() => setMcpOpen(false)} /> : null}
+      {mcpOpen ? (
+        <Suspense fallback={null}>
+          <McpDialog onClose={() => setMcpOpen(false)} />
+        </Suspense>
+      ) : null}
 
       {/* v2.3：选中会话文字后的右键菜单（只有「复制」一项） */}
       {streamMenu ? (
@@ -1100,6 +1009,69 @@ export function AgentPanel({ onOpenSettings }: { onOpenSettings?: () => void }):
     </div>
   )
 }
+
+/** 只有正在输出的回答订阅正文，历史轮和输入框不随每个增量重渲染。 */
+function StreamingResponse({ process, onUpdate }: { process: ReactNode; onUpdate: () => void }): ReactNode {
+  const text = useApp((s) => s.streamingText)
+  useLayoutEffect(() => {
+    if (text) onUpdate()
+  }, [text, onUpdate])
+  return <FinalResponseView text={text ?? ''} process={process} streaming />
+}
+
+const ConversationTurn = memo(function ConversationTurn({
+  turn, signal, toggleTurn, streaming, onStreamUpdate
+}: {
+  turn: TurnSlice
+  signal: CollapseSignal
+  toggleTurn: (key: string) => void
+  streaming: boolean
+  onStreamUpdate: () => void
+}): ReactNode {
+  // 仍在流式输出时，上一段回答属于过程，新的正文放在整个过程之后。
+  const { replyIdx, tailIdx } = streaming
+    ? { replyIdx: -1, tailIdx: -1 }
+    : resolveTurnBoundary(turn.body)
+  const reply = turn.body[replyIdx]
+  const tail = turn.body[tailIdx]
+  const turnEnd = tail?.kind === 'finish' ? tail : undefined
+  const folded = !!turnEnd && !signal.open
+  const processNodes = folded
+    ? null
+    : turn.body.map((seg, i) => {
+        if (i === replyIdx || i === tailIdx) return null
+        return seg.kind === 'toolGroup'
+          ? <ToolGroup key={seg.key} items={seg.items} />
+          : <MessageView key={seg.id} m={seg} />
+      })
+  return (
+    <>
+      {turn.user ? <MessageView m={turn.user} /> : null}
+      <CollapseContext.Provider value={signal}>
+        {streaming ? (
+          <StreamingResponse process={processNodes} onUpdate={onStreamUpdate} />
+        ) : reply?.kind === 'assistant' ? (
+          <FinalResponseView
+            text={reply.text}
+            turnEnd={turnEnd}
+            turnKey={turn.key}
+            onToggleTurn={toggleTurn}
+            allOpen={signal.open}
+            msgId={reply.id}
+            process={processNodes}
+          />
+        ) : (
+          <>
+            {processNodes}
+            {turnEnd ? (
+              <TurnCompleteBanner m={turnEnd} turnKey={turn.key} onToggleTurn={toggleTurn} allOpen={signal.open} />
+            ) : null}
+          </>
+        )}
+      </CollapseContext.Provider>
+    </>
+  )
+})
 
 /**
  * 会话区右键菜单（v2.3）：在会话里选中文字后右键 → 只复制选中的那一段。
@@ -1177,8 +1149,15 @@ function SessionHistory({ onOpen }: { onOpen: () => void }): ReactNode {
   }
 
   const onEnter = (meta: SessionNodeMeta): void => {
+    if (useApp.getState().agentRunning) {
+      setNotice('请先停止当前任务或等它结束，再切换会话')
+      return
+    }
     void openSession(meta.id)
-      .then(onOpen)
+      .then((opened) => {
+        if (opened) onOpen()
+        else if (useApp.getState().activeRootId !== meta.id) setNotice('未打开该会话，请检查会话是否仍然存在')
+      })
       .catch(() => setNotice('读取会话失败'))
   }
 

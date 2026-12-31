@@ -73,7 +73,7 @@ export class TerminalBuffer {
     return this.bytes
   }
 
-  /** 最近一次分配的序号；缓冲为空时为 0（渲染层把它当作「快照水位」） */
+  /** 最近一次分配的序号，初始为 0，清屏不回退。 */
   get lastSeq(): number {
     return this.seq
   }

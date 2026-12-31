@@ -3,12 +3,14 @@ import { EVENT } from '@shared/channels'
 import { formatBytes } from '@shared/attachments'
 import type {
   AppInfoPayload,
+  ChangeUserDataResult,
   ClearDataPayload,
   StorageEntryPayload,
   StorageReportPayload,
   StorageScopeId
 } from '@shared/api'
 import { useApp } from '@/stores/app'
+import { useEscLayer } from '@/features/shortcuts/useEscLayer'
 import { Row, Section } from '@/components/settings-kit'
 import {
   Chip,
@@ -158,6 +160,10 @@ export function GeneralPanel(): ReactNode {
 
   const [pendingUserDataDir, setPendingUserDataDir] = useState<string | null>(null)
   const [migrating, setMigrating] = useState(false)
+  const [migrationIssue, setMigrationIssue] = useState<ChangeUserDataResult | null>(null)
+  useEscLayer(() => {
+    if (!migrating) setPendingUserDataDir(null)
+  }, pendingUserDataDir !== null)
   /** T4.4：迁移进度（done/total + 当前文件），让「换目录」期间界面不是假死 */
   const [migrateProgress, setMigrateProgress] = useState<{ done: number; total: number } | null>(null)
 
@@ -165,6 +171,7 @@ export function GeneralPanel(): ReactNode {
     try {
       const picked = await window.api.app.pickDirectory('选择数据主目录')
       if (!picked || picked === (info?.userDataDir ?? '')) return
+      setMigrationIssue(null)
       setPendingUserDataDir(picked)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -172,7 +179,7 @@ export function GeneralPanel(): ReactNode {
   }
 
   const confirmUserDataDirChange = async (migrate: boolean): Promise<void> => {
-    if (!pendingUserDataDir) return
+    if (!pendingUserDataDir || migrating) return
     setMigrating(true)
     setMigrateProgress(null)
     setError('')
@@ -181,9 +188,15 @@ export function GeneralPanel(): ReactNode {
         targetDir: pendingUserDataDir,
         migrateData: migrate
       })
-      if (res.success) {
-        await window.api.app.relaunch()
+      if (!res.success) {
+        setMigrationIssue(res)
+        setMigrating(false)
+        setMigrateProgress(null)
+        return
       }
+      if (res.needsRestart) await window.api.app.relaunch()
+      setPendingUserDataDir(null)
+      setMigrating(false)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
       setMigrating(false)
@@ -218,19 +231,15 @@ export function GeneralPanel(): ReactNode {
     try {
       const picked = await window.api.app.pickDirectory(`选择${label}`)
       if (!picked) return
-      const curStorage = settings.storage ?? {
-        userDataDir: '',
-        exportsDir: '',
-        attachmentsDir: '',
-        snapshotsDir: '',
-        topologyDir: ''
-      }
-      await updateSettings({
+      setNotice('')
+      const curStorage = useApp.getState().settings.storage
+      const saved = await updateSettings({
         storage: {
           ...curStorage,
           [key]: picked
         }
       })
+      if (!saved.ok) throw new Error(saved.error)
       setNotice(`已将${label}更新为：${picked}（即时生效）`)
       await load()
     } catch (e) {
@@ -243,19 +252,15 @@ export function GeneralPanel(): ReactNode {
     label: string
   ): Promise<void> => {
     try {
-      const curStorage = settings.storage ?? {
-        userDataDir: '',
-        exportsDir: '',
-        attachmentsDir: '',
-        snapshotsDir: '',
-        topologyDir: ''
-      }
-      await updateSettings({
+      setNotice('')
+      const curStorage = useApp.getState().settings.storage
+      const saved = await updateSettings({
         storage: {
           ...curStorage,
           [key]: ''
         }
       })
+      if (!saved.ok) throw new Error(saved.error)
       setNotice(`已恢复${label}为默认目录`)
       await load()
     } catch (e) {
@@ -540,9 +545,29 @@ export function GeneralPanel(): ReactNode {
                   {pendingUserDataDir}
                 </dd>
               </dl>
-              <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 12 }}>
-                💡 推荐选择「复制数据并重启」：自动把当前会话记录、快照、配置和自定义技能复制到新目录。
-              </p>
+              {migrationIssue ? (
+                <div role="alert" style={{ marginTop: 12, fontSize: 'var(--text-sm)' }}>
+                  <strong>{migrationIssue.error ?? '目录切换失败'}</strong>
+                  <p>
+                    已复制 {migrationIssue.migratedFiles ?? 0} 项，跳过同名文件 {migrationIssue.conflicts?.length ?? 0} 项，
+                    失败 {migrationIssue.failedFiles?.length ?? 0} 项。已复制的文件保留在目标目录。
+                  </p>
+                  <details>
+                    <summary>查看未复制的项目</summary>
+                    <pre style={{ maxHeight: '22vh', overflow: 'auto', whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                      {[
+                        ...(migrationIssue.conflicts ?? []).map((name) => `同名  ${name}`),
+                        ...(migrationIssue.failedFiles ?? []).map((name) => `失败  ${name}`)
+                      ].join('\n')}
+                    </pre>
+                  </details>
+                  <p>可取消后另选空目录。若直接切换，重启后将使用目标目录现有的数据。</p>
+                </div>
+              ) : (
+                <p style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', marginTop: 12 }}>
+                  复制数据会保留原目录的会话记录、快照、配置和自定义技能。目标目录的同名文件会保留。
+                </p>
+              )}
               <div className="dialog-actions" style={{ marginTop: 20 }}>
                 <button className="btn" disabled={migrating} onClick={() => setPendingUserDataDir(null)}>
                   取消
@@ -552,19 +577,21 @@ export function GeneralPanel(): ReactNode {
                   disabled={migrating}
                   onClick={() => void confirmUserDataDirChange(false)}
                 >
-                  仅切换为空目录并重启
+                  {migrationIssue ? '仍切换到目标目录并重启' : '仅切换目录并重启'}
                 </button>
-                <button
-                  className="btn primary"
-                  disabled={migrating}
-                  onClick={() => void confirmUserDataDirChange(true)}
-                >
-                  {migrating
-                    ? migrateProgress && migrateProgress.total > 0
-                      ? `正在迁移 ${migrateProgress.done}/${migrateProgress.total}…`
-                      : '正在迁移数据并重启…'
-                    : '复制数据并重启'}
-                </button>
+                {!migrationIssue && (
+                  <button
+                    className="btn primary"
+                    disabled={migrating}
+                    onClick={() => void confirmUserDataDirChange(true)}
+                  >
+                    {migrating
+                      ? migrateProgress && migrateProgress.total > 0
+                        ? `正在迁移 ${migrateProgress.done}/${migrateProgress.total}…`
+                        : '正在迁移数据并重启…'
+                      : '复制数据并重启'}
+                  </button>
+                )}
               </div>
             </div>
           </div>

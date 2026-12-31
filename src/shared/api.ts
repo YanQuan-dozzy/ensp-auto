@@ -36,6 +36,11 @@ export interface ChangeReportResult {
 export interface TerminalWriteResult {
   accepted: boolean
   queued: boolean
+  /** 认证提示下的输入不允许由终端本地回显。 */
+  suppressEcho?: boolean
+  /** 未提交的末行仍留在主进程，等待当前命令结束后补发。 */
+  pendingLine?: boolean
+  error?: string
 }
 
 export interface TerminalBufferPayload {
@@ -109,6 +114,7 @@ export interface TerminalClosedPayload {
 
 export interface TerminalClearPayload {
   deviceId: string
+  seq: number
 }
 
 /** v0.4：MCP 服务运行态（EVENT.mcpStatus 载荷） */
@@ -234,6 +240,9 @@ export interface ChangeUserDataResult {
   needsRestart: boolean
   migratedFiles?: number
   migratedBytes?: number
+  /** 复制不完整时保持当前主目录，交由用户核对目标内容。 */
+  conflicts?: string[]
+  failedFiles?: string[]
   error?: string
 }
 
@@ -332,6 +341,8 @@ export interface RendererApi {
       opts?: {
         rootId?: string | null
         startNodeId?: string | null
+        /** 首条指令重新生成时沿用保留下来的根节点。 */
+        reuseRoot?: boolean
         attachments?: Attachment[]
         /** v2.7：计划模式（只读探索 + 方案评审批准后才允许写操作） */
         planMode?: boolean
@@ -513,6 +524,7 @@ export interface RendererApi {
     remove(id: string): Promise<boolean>
     /** 整体替换启用集合，返回最新列表 */
     setEnabled(ids: string[]): Promise<SkillSummary[]>
+    setOneEnabled(id: string, enabled: boolean): Promise<SkillSummary[]>
     /** 弹系统文件多选框导入 .md 技能；取消返回 null */
     importFiles(): Promise<SkillImportPayload | null>
     /** 弹目录选择框，递归收集 .md 导入；取消返回 null */

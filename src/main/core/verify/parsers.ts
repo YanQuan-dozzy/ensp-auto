@@ -17,11 +17,14 @@ export interface PingStats {
 
 /** 解析 `ping -c N <ip>` 的 VRP 回显（英文统计行；乱码/未命中返回 null） */
 export function parsePingOutput(text: string): PingStats | null {
-  const stats = /(\d+)\s+packet\(s\)\s+transmitted,\s+(\d+)\s+packet\(s\)\s+received[^,]*,\s*([\d.]+)%\s+packet\s+loss/i.exec(text)
+  const stats = /(\d+)\s+packet(?:\(s\)|s)?\s+transmitted,?\s+(\d+)\s+packet(?:\(s\)|s)?\s+received,?\s+(\d+(?:\.\d+)?)%\s+packet\s+loss/i.exec(text)
   if (!stats) return null
   const transmitted = Number.parseInt(stats[1]!, 10)
   const received = Number.parseInt(stats[2]!, 10)
   const lossPercent = Number.parseFloat(stats[3]!)
+  if (!Number.isSafeInteger(transmitted) || !Number.isSafeInteger(received) ||
+      transmitted < 1 || received > transmitted || lossPercent > 100 ||
+      Math.abs(100 * (transmitted - received) / transmitted - lossPercent) > 1) return null
   const rtt = /round-trip\s+min\/avg\/max\s*=\s*([\d.]+)\/([\d.]+)\/([\d.]+)\s*ms/i.exec(text)
   return {
     transmitted,
@@ -81,11 +84,11 @@ export interface DhcpPool {
   usedAddresses?: number
 }
 
-/** 解析 `display ip pool` 回显（多池/单池皆可；只取 ≤12 池，块头丢失时用未命名池占位） */
+/** 匹配时扫描全部池，展示条数在工具出口限制。 */
 export function parseDhcpPools(text: string): DhcpPool[] {
   const out: DhcpPool[] = []
   // 按 Pool name 分块；无 `Pool name:` 头（自由格式）时整体视为一个未命名池
-  const nameRe = /^\s*Pool\s+name\s*:\s*(\S+)/gm
+  const nameRe = /^[ \t]*Pool[ \t]+name[ \t]*[:：][ \t]*(\S+)/gim
   const matches = [...text.matchAll(nameRe)]
   const blocks: { name: string; block: string }[] = []
   for (let i = 0; i < matches.length; i++) {
@@ -113,7 +116,6 @@ export function parseDhcpPools(text: string): DhcpPool[] {
     const used = num(/Used\s+addresses\s*[:：]\s*(\d+)/i)
     if (used !== undefined) pool.usedAddresses = used
     out.push(pool)
-    if (out.length >= 12) break
   }
   return out
 }
@@ -180,7 +182,6 @@ export function parseRoutingTable(text: string): RoutingEntry[] {
     }
     if (extra && !IPV4_TOKEN_RE.test(extra)) entry.interface = extra
     rows.push(entry)
-    if (rows.length >= 200) break
   }
   return rows
 }
@@ -215,7 +216,6 @@ export function parseArpTable(text: string): ArpEntry[] {
       ...(type ? { type: type.toUpperCase() } : {}),
       ...(iface ? { interface: iface } : {})
     })
-    if (out.length >= 200) break
   }
   return out
 }
@@ -293,13 +293,20 @@ export interface EthTrunkInfo {
   members: EthTrunkMember[]
 }
 
-/** 解析 `display eth-trunk [N]` 回显（取第一个聚合组块） */
-export function parseEthTrunk(text: string): EthTrunkInfo | null {
-  const first = /^(\S+?)'s\s+state\s+information/i.exec(text)
+/** 按编号选取聚合组块。没有指定时保留取首组的行为。 */
+export function parseEthTrunk(text: string, trunkId?: number): EthTrunkInfo | null {
+  const headers = text.matchAll(/^\s*(Eth-Trunk\d+)'s\s+state\s+information/gim)
+  let first: RegExpMatchArray | undefined
+  for (const header of headers) {
+    if (trunkId === undefined || header[1]?.toLowerCase() === `eth-trunk${trunkId}`) {
+      first = header
+      break
+    }
+  }
   if (!first) return null
-  const block = text.slice(first.index)
-  const next = /^(\S+?)'s\s+state\s+information/im.exec(block.slice(first[0].length))
-  const body = next ? block.slice(0, next.index + first[0].length) : block
+  const block = text.slice((first.index ?? 0) + first[0].length)
+  const next = /^\s*Eth-Trunk\d+'s\s+state\s+information/im.exec(block)
+  const body = next ? block.slice(0, next.index) : block
   const info: EthTrunkInfo = { trunk: first[1]!, members: [] }
   const wm = /WorkingMode\s*:\s*(\S+)/i.exec(body)
   if (wm) info.workingMode = wm[1]!.toUpperCase()
@@ -347,8 +354,9 @@ export function isIpv4Address(ip: string): boolean {
  * 与 `kind === 'ping' && clean.includes('packet')`）—— 改一处忘一处就会漂移，
  * 故上提到这里做单一事实源。**只对 ping 生效**，别拿去放宽其它命令的失败判定。
  */
-export function isTolerablePingFailure(r: { clean: string }): boolean {
-  return r.clean.includes('packet')
+export function isTolerablePingFailure(r: { clean: string; errorCode?: string }): boolean {
+  // 仅容忍设备返回的失败。中断、超时、回显不完整时不能凭半段统计行报成功。
+  return (!r.errorCode || r.errorCode === 'FAILED') && r.clean.includes('packet')
 }
 
 /** 把 "10.0.12.0/24" 解析成 { base, prefix }；非法返回 null。
@@ -433,7 +441,6 @@ export function parseOspfPeers(text: string): OspfPeer[] {
       neighborId: tok[2]!,
       state: canonicalOspfState(tok[3]!)
     })
-    if (out.length >= 64) break
   }
   return out
 }
@@ -449,5 +456,5 @@ export function routeMatches(entry: RoutingEntry, target: string): boolean {
   const ip = ipToInt(target)
   if (ip === null) return false
   const mask = net.prefix === 0 ? 0 : (0xffffffff << (32 - net.prefix)) >>> 0
-  return (ip & mask) === net.base
+  return ((ip & mask) >>> 0) === net.base
 }

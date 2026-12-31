@@ -1,4 +1,7 @@
+import { isAscii } from 'node:buffer'
+import { CommandBuffer } from './CommandBuffer'
 import { randomUUID } from 'node:crypto'
+import type { TerminalWriteResult } from '@shared/api'
 import type { CommandResult, Encoding, PromptInfo } from '@shared/types'
 import { type ByteChannel, connectTcp } from '../transport/ByteChannel'
 import {
@@ -69,7 +72,6 @@ interface ActiveState {
   hops: number
   /** 上一次发送分页推进键时的缓冲区长度，用于避免重复推进 */
   advancedAtLen: number
-  abortHandler: (() => void) | null
 }
 
 interface ResolveOverrides {
@@ -82,6 +84,19 @@ interface ResolveOverrides {
 }
 
 const MAX_QUEUE = 100
+const MAX_INTERACTIVE_CHARS = 64 * 1024
+
+/** 只编辑尚未交给设备的字符，避免把原始退格混入后续排队的命令。 */
+function editPendingLine(line: string, data: string): string {
+  if (!/[\x08\x7f\x15]/.test(data)) return line + data
+  const chars = Array.from(line)
+  for (const ch of data) {
+    if (ch === '\b' || ch === '\x7f') chars.pop()
+    else if (ch === '\x15') chars.length = 0
+    else chars.push(ch)
+  }
+  return chars.join('')
+}
 const DETECT_WINDOW = 4096
 
 /**
@@ -115,22 +130,9 @@ export class TelnetClient {
   /** 握手唤醒定时器（连接后无数据则补发回车） */
   private nudgeTimer: NodeJS.Timeout | null = null
 
-  // 当前命令的累积缓冲：head 保留前段，tail 滚动保留后段，便于截断时头尾都留
-  private head: Buffer[] = []
-  private headLen = 0
-  private tail: Buffer[] = []
-  private tailLen = 0
-  private totalLen = 0
-  private truncated = false
-  /**
-   * concat 结果缓存（T4.2）。
-   *
-   * head/tail 是分片数组，每调一次 combined() 就要 concat 一遍；
-   * 而一次 handleData 里 evaluate / armQuietTimer→onQuiet / buildResult 会各调一次，
-   * 512KB 回显下就是同一份内容被反复拼 3 遍。缓存由 append/resetBuffer 失效，
-   * 保证「一个 chunk 只拼一次」。
-   */
-  private combinedCache: Buffer | null = null
+  private readonly response: CommandBuffer
+  /** 同一任务排队的命令共用一个监听器，未下发的命令也可以立即取消。 */
+  private readonly abortHandlers = new Map<AbortSignal, () => void>()
 
   // 交互通道按行累积（**只放设备还没收到的字符**）
   private interactiveLine = ''
@@ -143,7 +145,8 @@ export class TelnetClient {
   private deviceHasUncommittedInput = false
 
   /** 中断（Ctrl+C）发出后的排空窗口：此期间 pump 停止推进，避免设备迟到输出污染下一条命令缓冲（D11） */
-  private drainingUntil = 0
+  private drainTimer: NodeJS.Timeout | null = null
+  private drainDeadline = 0
 
   private rawSubs = new Set<(chunk: Uint8Array) => void>()
   private closeSubs = new Set<(reason: string) => void>()
@@ -161,6 +164,7 @@ export class TelnetClient {
 
   constructor(options: TelnetClientOptions = {}) {
     this.opts = { ...DEFAULT_TELNET_OPTIONS, ...options }
+    this.response = new CommandBuffer(this.opts.maxBytes)
     this.encodingPref = options.encoding ?? 'auto'
     this.outboundEncoding = options.outboundEncoding ?? 'utf8'
     // 显式声明时立刻生效：终端在连接成功那一刻就要按它解码（ConnectResult.encoding
@@ -246,22 +250,36 @@ export class TelnetClient {
    * telnet 便捷入口：按默认主机（127.0.0.1）建 TCP 管道后走 connectChannel。
    * 保留此签名以兼容既有调用（含 telnet.test.mjs）。
    */
-  async connect(port: number): Promise<ConnectResult> {
-    const ch = await connectTcp(DEFAULT_HOST, port, this.opts.connectTimeoutMs)
-    return this.connectChannel(ch)
+  async connect(port: number, signal?: AbortSignal): Promise<ConnectResult> {
+    const ch = await connectTcp(DEFAULT_HOST, port, this.opts.connectTimeoutMs, signal)
+    return this.connectChannel(ch, signal)
   }
 
   /**
    * 通用入口：接收任何已就绪的字节管道（telnet 或 SSH）完成握手。
    * 握手、关分页、编码锁定等状态机逻辑与此处共用的状态无关，只换字节来源。
    */
-  async connectChannel(ch: ByteChannel): Promise<ConnectResult> {
-    if (this.channel) {
+  async connectChannel(ch: ByteChannel, signal?: AbortSignal): Promise<ConnectResult> {
+    if (this.channel || this.closed || signal?.aborted) {
       ch.destroy()
-      throw new Error('已经连接')
+      throw new Error(signal?.aborted ? '已取消设备连接' : this.closed ? '连接已关闭' : '已经连接')
     }
     this.channel = ch
+    const cancel = (): void => this.shutdown('已取消设备连接')
+    signal?.addEventListener('abort', cancel, { once: true })
+    try {
+      const result = await this.handshake(ch)
+      if (this.closed || !ch.writable) throw new Error(this.closeReason || '连接已关闭')
+      return result
+    } catch (error) {
+      this.close()
+      throw error
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+    }
+  }
 
+  private async handshake(ch: ByteChannel): Promise<ConnectResult> {
     ch.onData((chunk) => this.handleData(Buffer.from(chunk)))
     ch.onError((e) => this.shutdown(`连接错误：${e.message}`))
     ch.onClose(() => this.shutdown('连接已关闭'))
@@ -273,7 +291,7 @@ export class TelnetClient {
     this.nudgeTimer = setTimeout(() => {
       const handshakePending = this.active?.item.kind === 'handshake'
       if (!this.closed && handshakePending && this.channel && this.channel.writable) {
-        this.channel.write(this.outbound('\r\n'))
+        this.send(this.outbound('\r\n'))
       }
       this.nudgeTimer = null
     }, this.opts.connectNudgeMs)
@@ -286,7 +304,8 @@ export class TelnetClient {
     })
     this.clearNudge()
 
-    const m = matchPromptTail(stripAnsi(decode(this.combined(), this.encoding).text))
+    if (this.closed) throw new Error(this.closeReason || '连接已关闭')
+    const m = matchPromptTail(stripAnsi(decode(this.response.snapshot(), this.encoding).text))
     if (!m) {
       this.close()
       const reason = hs.awaitingConfirm ? '设备要求认证（Username/Password）' : '未能在超时内读到提示符'
@@ -301,7 +320,7 @@ export class TelnetClient {
     if (this.opts.disablePagingOnConnect) {
       try {
         const r = await this.exec('screen-length 0 temporary', { timeoutMs: 5000 })
-        pagingDisabled = r.ok && !r.errorCode
+        pagingDisabled = r.ok && !r.errorCode && !r.awaitingConfirm && r.settled === 'prompt'
       } catch {
         pagingDisabled = false
       }
@@ -320,15 +339,20 @@ export class TelnetClient {
   /**
    * 程序通道：给代理 / 工具层用，返回清洗后的结构化结果。
    *
-   * 若上一条命令停在 [Y/N] 上（confirmPaused），本次调用即视为「显式应答」：
-   * 解除挂起，并把这条命令**插到队首** —— 设备只会把紧接着的输入当成对提示的回答，
-   * 若让它排在早先入队的命令后面，被吃掉的就会是那条无辜的命令（R6 的同一个坑）。
+   * 停在 [Y/N] 时只接受显式应答，普通命令不能被设备当成回答。
    */
   exec(command: string, opts: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<CommandResult> {
     if (this.closed) {
       return Promise.resolve(this.synthetic('CLOSED', '连接已关闭'))
     }
-    if (this.queue.length >= MAX_QUEUE) {
+    if (opts.signal?.aborted) return Promise.resolve(this.synthetic('ABORTED', '命令已取消，未下发'))
+    if (this.deviceHasUncommittedInput || this.interactiveLine.trim()) {
+      return Promise.resolve(this.synthetic('BUSY', '终端已有未提交的输入，请先完成或清空当前行'))
+    }
+    if (this.confirmPaused && (!/^[yn]?$/i.test(command) || AUTH_RE.test(this.confirmPromptText))) {
+      return Promise.resolve(this.synthetic('BUSY', '设备正在等待确认或认证，请先处理终端提示，命令未下发'))
+    }
+    if (!this.confirmPaused && this.queue.length >= MAX_QUEUE) {
       return Promise.resolve(this.synthetic('UNKNOWN', `命令队列已满（${MAX_QUEUE}），拒绝入队`))
     }
     const isConfirmAnswer = this.confirmPaused
@@ -361,66 +385,62 @@ export class TelnetClient {
    * 2. 占用期间积压的 `interactiveLine` 在占用结束后从不补发，
    *    此后直写的字符与缓冲内容错位（缓冲里有 'dis'，直写的 'p' 却先到设备）。
    */
-  writeInteractive(data: string): { accepted: boolean; queued: boolean } {
+  writeInteractive(data: string): TerminalWriteResult {
     if (this.closed) return { accepted: false, queued: false }
     if (!data) return { accepted: true, queued: false }
-
     const busy = this.isBusyForInteractive()
-
-    // 不含回车：空闲直写，占用只缓冲
-    if (!/[\r\n]/.test(data)) {
-      if (busy) {
-        this.interactiveLine += data
-        return { accepted: true, queued: true }
-      }
-      if (this.interactiveLine) this.flushInteractiveBacklog()
-      this.deviceHasUncommittedInput = true
-      this.channel?.write(this.outbound(data))
+    const isAnswer = this.confirmPaused
+    const suppressEcho = isAnswer && AUTH_RE.test(this.confirmPromptText)
+    if (data === '\x03' && busy && !isAnswer) {
+      this.interactiveLine = ''
+      if (this.active?.item.kind === 'interactive') this.interrupt('ABORTED', '手动中断')
       return { accepted: true, queued: false }
     }
+    if (data.length + this.interactiveLine.length > MAX_INTERACTIVE_CHARS) {
+      return { accepted: false, queued: false, error: '终端输入过长，本次输入未发送，请分段粘贴' }
+    }
 
-    // 含回车：按行拆开，每行作为一条交互命令入队。
-    // 粘贴多行文本时设备本来就是逐行执行，拆开入队可让每一行都走完整判定，
-    // 也保证入队项永远不会带内嵌换行（writeCommand 会拒绝这种载荷）。
-    const raw = this.interactiveLine + data
-    this.interactiveLine = ''
-    const lines = raw.split(/[\r\n]+/).filter((l) => l.trim().length > 0)
+    // 空闲时逐字符直写，仍由设备处理光标、补全和退格。
+    if (!/[\r\n]/.test(data) && !busy) {
+      if (this.interactiveLine) this.flushInteractiveBacklog()
+      const payload = this.outbound(data)
+      this.deviceHasUncommittedInput = !data.endsWith('\x03')
+      return { accepted: this.send(payload), queued: false }
+    }
+    // 提交前检查整批字符编码和队列余量。被拒绝时不得清空输入、解除确认或先发前几行。
+    if (this.outboundEncoding !== 'utf8') {
+      try { this.outbound(data) } catch {
+        return { accepted: false, queued: false, error: '终端输入无法按设备编码发送，请检查字符' }
+      }
+    }
+    if (!/[\r\n]/.test(data)) {
+      this.interactiveLine = editPendingLine(this.interactiveLine, data)
+      return { accepted: true, queued: true, suppressEcho }
+    }
 
-    // 设备行编辑缓冲里已有用户直写进去的内容 → 这一行只能「补回车」提交，
-    // 不能再发一遍整行（'disp' 已在设备上，重发会变成 'dispdisp'）。
-    // 若用户在占用期间又敲了后半段（lines 非空），把后半段入队即可 ——
-    // 设备会把它接在行缓冲后面，拼成完整的一行。
-    if (this.deviceHasUncommittedInput) {
-      this.deviceHasUncommittedInput = false
-      const isAnswer = this.confirmPaused
-      this.confirmPaused = false
-      this.enqueueInteractive(lines.length > 0 ? lines : [''], isAnswer)
+    // 只把明确按了回车的行提交。设备上已有半行时，开头的回车必须单独补发。
+    const parts = data.split(/\r\n|[\r\n]/)
+    const tail = editPendingLine('', parts.pop()!)
+    const direct = this.deviceHasUncommittedInput
+    const lines: string[] = []
+    for (const [i, part] of parts.entries()) {
+      const line = editPendingLine(i === 0 ? this.interactiveLine.replace(/^\r/, '') : '', part)
+      if ((i === 0 && (direct || isAnswer)) || line.trim()) lines.push(line)
+    }
+    if (!lines.length && busy && !tail) {
+      this.interactiveLine = '\r'
       return { accepted: true, queued: true }
     }
-
-    if (lines.length === 0) {
-      // 空行回车（D12）：
-      // ① 停在 [Y/N] 上 → 视为显式应答，走队列插队（与 exec() 同路径）；
-      // ② 只是被代理占用 → 把这次回车放回缓冲，等 flushInteractiveBacklog 补发；
-      // ③ 完全空闲 → 入队一条空命令（writeCommand('') 正好写出一个回车），
-      //    顺带走完一次判定周期，设备若弹 [Y/N] 能被正确挂起。
-      if (this.confirmPaused) {
-        this.confirmPaused = false
-        this.enqueueInteractive([''], true)
-      } else if (busy) {
-        this.interactiveLine = '\r'
-      } else {
-        this.enqueueInteractive([''], false)
-      }
-      return { accepted: true, queued: busy }
+    if (!lines.length) lines.push('')
+    const room = Math.max(isAnswer ? 1 : 0, MAX_QUEUE - this.queueLength)
+    if (lines.length > room) {
+      return { accepted: false, queued: false, error: '终端队列容量不足，本次输入未发送，请分批提交' }
     }
-
-    // 用户在确认提示上按回车（此时 lines 非空）= 显式应答：解除挂起并插队
-    const isConfirmAnswer = this.confirmPaused
+    this.interactiveLine = tail
+    this.deviceHasUncommittedInput = false
     this.confirmPaused = false
-    // D13：批量整体入队（首插/追加一次完成），保证粘贴顺序与执行顺序一致
-    this.enqueueInteractive(lines, isConfirmAnswer)
-    return { accepted: true, queued: busy }
+    this.enqueueInteractive(lines, isAnswer)
+    return { accepted: !this.closed, queued: busy, suppressEcho, pendingLine: !!tail }
   }
 
   /**
@@ -430,8 +450,8 @@ export class TelnetClient {
    * 队列顺序与设备实际收到的顺序就此错位。
    */
   private isBusyForInteractive(): boolean {
-    if (this.confirmPaused) return true
-    return this.active?.item.kind === 'program' || this.queue.length > 0
+    if (this.confirmPaused || this.drainTimer) return true
+    return !!this.active || this.queue.length > 0
   }
 
   /**
@@ -442,7 +462,7 @@ export class TelnetClient {
    */
   private flushInteractiveBacklog(): void {
     if (!this.interactiveLine) return
-    if (this.active || this.queue.length || this.confirmPaused) return
+    if (this.active || this.queue.length || this.confirmPaused || this.drainTimer) return
     const backlog = this.interactiveLine
     this.interactiveLine = ''
     // 补发的是普通字符 → 设备行缓冲从此有未提交内容；补发的是回车 → 正好提交掉。
@@ -450,7 +470,7 @@ export class TelnetClient {
     // '\rdisp'，含换行但并未提交，旧判据会错置 false，此后一次粘贴型输入就会整行重发，
     // 与设备行缓冲拼成 'dispdisplay ip int'。
     this.deviceHasUncommittedInput = !/[\r\n]$/.test(backlog)
-    this.channel?.write(this.outbound(backlog))
+    this.send(this.outbound(backlog))
   }
 
   close(): void {
@@ -480,6 +500,7 @@ export class TelnetClient {
         resolve,
         signal: partial.signal
       }
+      if (item.signal) this.listenForAbort(item.signal)
       if (toFront && !this.active) this.queue.unshift(item)
       else this.queue.push(item)
       this.pump()
@@ -498,50 +519,61 @@ export class TelnetClient {
    * 返回值忽略：交互通道不向调用方回传命令结果。
    */
   private enqueueInteractive(lines: string[], toFront: boolean): void {
-    const room = MAX_QUEUE - (this.queue.length + (this.active ? 1 : 0))
-    if (lines.length > room) {
-      // 超预算：丢弃超出的行（保持信号完整；一行粘贴 201 行的场景现实中不会发生）
-      lines = lines.slice(0, room)
-      if (lines.length === 0) return
-    }
-    const items: QueueItem[] = lines.map((command) => {
-      let resolve: (r: CommandResult) => void = () => {}
-      new Promise<CommandResult>((res) => {
-        resolve = res
-      })
-      return {
-        id: randomUUID(),
-        kind: 'interactive' as const,
-        command,
-        enqueuedAt: Date.now(),
-        timeoutMs: this.opts.timeoutMs,
-        resolve
-      }
-    })
+    const items: QueueItem[] = lines.map((command) => ({
+      id: randomUUID(),
+      kind: 'interactive',
+      command,
+      enqueuedAt: Date.now(),
+      timeoutMs: this.opts.timeoutMs,
+      resolve: () => {}
+    }))
     if (toFront && !this.active) this.queue.unshift(...items)
     else this.queue.push(...items)
     this.pump()
   }
 
+  private listenForAbort(signal: AbortSignal): void {
+    if (this.abortHandlers.has(signal)) return
+    const cancel = (): void => {
+      this.abortHandlers.delete(signal)
+      this.queue = this.queue.filter((item) => {
+        if (item.signal !== signal) return true
+        item.resolve(this.synthetic('ABORTED', '命令已取消，未下发'))
+        return false
+      })
+      // 只打断该任务自己已写出的命令。取消排队项不能干扰其他任务和人工确认。
+      if (this.active?.item.signal === signal) this.interrupt('ABORTED', '命令被中断')
+      else this.flushInteractiveBacklog()
+    }
+    this.abortHandlers.set(signal, cancel)
+    signal.addEventListener('abort', cancel, { once: true })
+  }
+
+  private interrupt(code: 'ABORTED' | 'TIMEOUT' | 'UNSETTLED', error: string): void {
+    this.confirmPaused = false
+    this.confirmPromptText = ''
+    this.drainDeadline = Date.now() + Math.max(this.opts.stallMs, this.opts.quietMs * 2)
+    this.waitForQuiet()
+    this.resolveActive({ errorCode: code, error })
+    this.send(this.outbound('\x03'))
+  }
+
+  /** 命令已中止，迟到的回显仅送往终端，等到连续静默后再允许下一条命令。 */
+  private waitForQuiet(): void {
+    if (this.drainTimer) clearTimeout(this.drainTimer)
+    this.drainTimer = setTimeout(() => {
+      this.drainTimer = null
+      this.flushInteractiveBacklog()
+      this.pump()
+    }, this.opts.quietMs)
+  }
+
   private pump(): void {
-    if (this.closed || this.active || !this.channel) return
-    if (Date.now() < this.drainingUntil) {
-      // D11：刚发过中断，等一个 quiet 窗口让设备的迟到输出先流完，
-      // 否则它们会落进下一条命令的缓冲，污染回显边界与提示符判定。
-      const wait = Math.min(this.drainingUntil - Date.now(), 250)
-      setTimeout(() => this.pump(), wait)
-      return
-    }
-    if (this.confirmPaused) {
-      // 设备停在 [Y/N] 上：不推进队列（否则下一条命令会被当成确认应答吃掉），
-      // 但要让已中止的排队项及时结算，避免它们永远悬挂。
-      this.settleAbortedQueue()
-      return
-    }
+    if (this.closed || this.active || !this.channel || this.drainTimer || this.confirmPaused) return
     const item = this.queue.shift()
     if (!item) return
 
-    this.resetBuffer()
+    this.response.reset()
 
     const state: ActiveState = {
       item,
@@ -550,39 +582,15 @@ export class TelnetClient {
       quietTimer: null,
       hardTimer: null,
       hops: 0,
-      advancedAtLen: -1,
-      abortHandler: null
+      advancedAtLen: -1
     }
     this.active = state
 
-    if (item.signal) {
-      // D11：中止不只是结算本地 Promise —— 设备可能仍在吐字节（长输出被打断）。
-      // 尽力向设备发 Ctrl+C（\x03）打断执行，并留一个 quiet 窗口给迟到输出排水，
-      // 否则它们会污染下一条命令的缓冲区（旧实现全仓无任何中断序列，R13）。
-      const onAbort = (): void => {
-        if (this.active === state) {
-          this.confirmPaused = false
-          try {
-            this.channel?.write(this.outbound('\x03'))
-          } catch {
-            /* 尽力而为 */
-          }
-          this.drainingUntil = Date.now() + this.opts.quietMs
-          this.resolveActive({ errorCode: 'ABORTED', error: '命令被中断' })
-        }
-      }
-      item.signal.addEventListener('abort', onAbort, { once: true })
-      state.abortHandler = onAbort
-      if (item.signal.aborted) {
-        onAbort()
-        return
-      }
-    }
-
     state.hardTimer = setTimeout(() => {
-      if (this.active === state) {
-        this.resolveActive({ errorCode: 'TIMEOUT', error: `命令超时（${item.timeoutMs}ms）` })
-      }
+      if (this.active !== state) return
+      const error = `命令超时（${item.timeoutMs}ms）`
+      if (item.kind === 'handshake') this.resolveActive({ errorCode: 'TIMEOUT', error })
+      else this.interrupt('TIMEOUT', error)
     }, item.timeoutMs)
 
     // 握手项（command 为空）只等数据，不下发任何字节；
@@ -595,6 +603,18 @@ export class TelnetClient {
         this.resolveActive({ errorCode: 'INVALID_INPUT', error: w.error })
         return
       }
+    }
+  }
+
+  /** write 返回 false 只表示背压。失去写权限或同步抛错才关闭并结算全部等待项。 */
+  private send(bytes: Uint8Array): boolean {
+    try {
+      if (!this.channel?.writable) throw new Error('通道已不可写')
+      this.channel.write(bytes)
+      return !this.closed
+    } catch (e) {
+      this.shutdown(`发送失败：${e instanceof Error ? e.message : String(e)}`)
+      return false
     }
   }
 
@@ -630,29 +650,15 @@ export class TelnetClient {
       const tick = (): void => {
         if (!this.channel || this.closed || i >= payload.length) return
         if (state !== null && this.active !== state) return
-        this.channel.write(payload.subarray(i, i + 1))
+        if (!this.send(payload.subarray(i, i + 1))) return
         i++
         setTimeout(tick, this.opts.charDelayMs)
       }
       tick()
       return { ok: true }
     }
-    this.channel.write(payload)
+    this.send(payload)
     return { ok: true }
-  }
-
-  /** 队列挂起期间，把已被中止（signal.aborted）的排队项结算掉，不留悬挂 Promise */
-  private settleAbortedQueue(): void {
-    if (!this.queue.length) return
-    const kept: QueueItem[] = []
-    for (const item of this.queue) {
-      if (item.signal?.aborted) {
-        item.resolve(this.synthetic('ABORTED', '命令被中断'))
-      } else {
-        kept.push(item)
-      }
-    }
-    this.queue = kept
   }
 
   // ———————————————————————————— 数据流入 ————————————————————————————
@@ -662,23 +668,32 @@ export class TelnetClient {
     // N28：同一个剥离器实例跨 chunk 复用，协商序列被 TCP 分片切开时不会泄漏成正文
     const clean = this.iacStripper.push(chunk)
 
+    if (!clean.length) return
     if (!this.active) {
+      if (this.drainTimer) {
+        if (Date.now() >= this.drainDeadline) {
+          this.shutdown('命令中断后持续收到回显，无法确认下一条命令的边界，请重新连接')
+          return
+        }
+        this.waitForQuiet()
+      }
       // 交互通道始终拿到原始字节（只剥 IAC），保证终端与代理看到同一条流
       this.emitRaw(clean)
       return
     }
 
     this.active.lastDataAt = Date.now()
-    this.append(clean)
+    this.response.append(clean)
 
     if (!this.encodingLocked) {
       if (this.encodingPref !== 'auto') {
         this.encoding = this.encodingPref
         this.encodingLocked = true
-      } else {
+      } else if (!isAscii(clean)) {
         // 只在出现非 ASCII 证据时才锁定编码。
         // 若在纯 ASCII 的握手阶段就锁定，后面出现的 GBK 中文描述会被按 UTF-8 误解。
-        const sample = this.combined().subarray(0, 65536)
+        // 取样窗口可能从汉字中间开始，跳过残留的 UTF-8 续字节再决定编码。
+        const sample = tailSlice(this.response.recent(65536 + 4), 65536)
         const verdict = detectEncodingDetailed(sample)
         this.encoding = verdict.encoding
         if (verdict.confident) this.encodingLocked = true
@@ -701,53 +716,6 @@ export class TelnetClient {
     for (const cb of this.rawSubs) cb(bytes)
   }
 
-  private append(chunk: Buffer): void {
-    const halfLimit = Math.floor(this.opts.maxBytes / 2)
-    this.totalLen += chunk.length
-    this.combinedCache = null
-
-    if (!this.truncated && this.totalLen > this.opts.maxBytes) {
-      this.truncated = true
-    }
-
-    if (this.truncated) {
-      // 超出上限后：head 停止增长，只维护滚动 tail，保证头尾都留
-      this.tail.push(chunk)
-      this.tailLen += chunk.length
-      const keep = Math.max(halfLimit, DETECT_WINDOW)
-      while (this.tailLen - (this.tail[0]?.length ?? 0) > keep && this.tail.length > 1) {
-        const dropped = this.tail.shift()!
-        this.tailLen -= dropped.length
-      }
-      return
-    }
-
-    if (this.headLen < halfLimit) {
-      this.head.push(chunk)
-      this.headLen += chunk.length
-      return
-    }
-    this.tail.push(chunk)
-    this.tailLen += chunk.length
-  }
-
-  private resetBuffer(): void {
-    this.head = []
-    this.headLen = 0
-    this.tail = []
-    this.tailLen = 0
-    this.totalLen = 0
-    this.truncated = false
-    this.combinedCache = null
-  }
-
-  private combined(): Buffer {
-    if (!this.combinedCache) {
-      this.combinedCache = Buffer.concat([...this.head, ...this.tail], this.headLen + this.tailLen)
-    }
-    return this.combinedCache
-  }
-
   private armQuietTimer(): void {
     const state = this.active
     if (!state) return
@@ -762,12 +730,13 @@ export class TelnetClient {
   private onQuiet(): void {
     const state = this.active
     if (!state) return
-    if (this.totalLen === 0) return // 还没收到任何字节，交给硬超时
+    if (state.item.kind === 'handshake') return // banner 到达不代表握手成功，必须看到提示符
+    if (this.response.length === 0) return // 还没收到任何字节，交给硬超时
 
     this.evaluate()
 
     // evaluate 若已处理（推进分页 / 命中强判定）则 active 会变化或已结束
-    if (this.active !== state) return
+    if (this.active !== state || state.advancedAtLen === this.response.length) return
 
     /*
      * 弱判定的触发条件刻意收紧：
@@ -777,12 +746,14 @@ export class TelnetClient {
      * 没有内容也没有提示符。若仅凭 quietMs 就收尾，会把慢命令判成提前结束，
      * 代理拿到的是残缺回显却以为是完整结果。
      */
-    const text = decode(this.combined(), this.encoding).text
-    const hasContent = cleanResponse(text, state.item.command).trim().length > 0
-    const endsWithNewline = /[\r\n]$/.test(text)
     const stalled = Date.now() - state.lastDataAt >= this.opts.stallMs
-
-    if ((hasContent && endsWithNewline) || stalled) {
+    // 截断后的换行可能只是一页的结尾，等到真正停滞；期间也不反复拼接头尾。
+    if (this.response.truncated && !stalled) {
+      this.armQuietTimer()
+      return
+    }
+    const text = stalled ? '' : decode(this.response.snapshot(), this.encoding).text
+    if (stalled || (/[\r\n]$/.test(text) && cleanResponse(text, state.item.command).trim())) {
       this.resolveActive({ settled: 'quiet' })
       return
     }
@@ -797,16 +768,18 @@ export class TelnetClient {
     const state = this.active
     if (!state) return
 
-    const bytes = this.combined()
+    const bytes = this.response.recent(DETECT_WINDOW + 4)
     const tailText = stripAnsi(decode(tailSlice(bytes, DETECT_WINDOW), this.encoding).text)
 
     // 1) 分页：缓冲区尾部是分页标记 → 发空格续读（同一处标记只推进一次）
     if (PAGING_TAIL_RE.test(tailText)) {
-      if (state.advancedAtLen !== this.totalLen && state.hops < this.opts.maxPagingHops) {
+      if (state.advancedAtLen === this.response.length) return
+      if (state.hops >= this.opts.maxPagingHops) {
+        this.interrupt('UNSETTLED', '分页次数达到上限，命令输出不完整')
+      } else {
         state.hops++
-        state.advancedAtLen = this.totalLen
-        this.channel?.write(this.outbound(PAGING_ADVANCE))
-        this.armQuietTimer()
+        state.advancedAtLen = this.response.length
+        if (this.send(this.outbound(PAGING_ADVANCE))) this.armQuietTimer()
       }
       return
     }
@@ -842,10 +815,7 @@ export class TelnetClient {
       return
     }
 
-    // 5) 超限
-    if (this.truncated) {
-      this.resolveActive({ settled: 'quiet' })
-    }
+    // 缓冲超限只影响保留内容，仍要等到命令真正结束，避免尾部污染下一条结果。
   }
 
   private resolveActive(over: ResolveOverrides): void {
@@ -855,8 +825,11 @@ export class TelnetClient {
 
     if (state.quietTimer) clearTimeout(state.quietTimer)
     if (state.hardTimer) clearTimeout(state.hardTimer)
-    if (state.abortHandler && state.item.signal) {
-      state.item.signal.removeEventListener('abort', state.abortHandler)
+    const signal = state.item.signal
+    if (signal && !this.queue.some((item) => item.signal === signal)) {
+      const listener = this.abortHandlers.get(signal)
+      if (listener) signal.removeEventListener('abort', listener)
+      this.abortHandlers.delete(signal)
     }
 
     const result = this.buildResult(state, over)
@@ -869,7 +842,7 @@ export class TelnetClient {
 
   private buildResult(state: ActiveState, over: ResolveOverrides): CommandResult {
     const ms = Date.now() - state.startedAt
-    const bytes = this.combined()
+    const bytes = this.response.snapshot()
     const decoded = decode(bytes, this.encoding)
     const rawText = decoded.text
 
@@ -891,7 +864,7 @@ export class TelnetClient {
       error = errInfo.message
     }
 
-    if (this.truncated && ok) {
+    if (this.response.truncated && ok) {
       // 截断不算失败，但必须让上层知道内容不完整
       errorCode = errorCode ?? 'TRUNCATED'
     }
@@ -908,7 +881,7 @@ export class TelnetClient {
       ...(error ? { error } : {}),
       ...(errorCode ? { errorCode } : {}),
       ...(hasWarning(clean) ? { hasWarning: true } : {}),
-      ...(this.truncated ? { truncated: true } : {}),
+      ...(this.response.truncated ? { truncated: true } : {}),
       ...(decoded.issues ? { decodeIssues: true } : {}),
       ms
     }
@@ -945,17 +918,16 @@ export class TelnetClient {
     this.confirmPaused = false
     this.confirmPromptText = ''
     this.clearNudge()
+    if (this.drainTimer) clearTimeout(this.drainTimer)
+    this.drainTimer = null
+    for (const [signal, listener] of this.abortHandlers) signal.removeEventListener('abort', listener)
+    this.abortHandlers.clear()
 
     const state = this.active
     this.active = null
     if (state) {
       if (state.quietTimer) clearTimeout(state.quietTimer)
       if (state.hardTimer) clearTimeout(state.hardTimer)
-      // T4.2：这里过去漏摘 abort 监听。每次「执行中异常断开」都会在调用方的
-      // AbortSignal 上留一个永不释放的监听（长任务里越积越多）。
-      if (state.abortHandler && state.item.signal) {
-        state.item.signal.removeEventListener('abort', state.abortHandler)
-      }
       const result = this.buildResult(state, { errorCode: 'CLOSED', error: reason })
       state.item.resolve({ ...result, ok: false })
     }

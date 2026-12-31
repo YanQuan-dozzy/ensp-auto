@@ -279,7 +279,7 @@ test('runDiagnostics：探活成功时报告「通过 + 耗时 + 模型名」', 
   const fakeFetch = async (_url, init) => {
     assert.equal(init.method, 'POST')
     assert.match(init.headers.authorization, /^Bearer /)
-    return { status: 200, text: async () => '{}' }
+    return { status: 200, text: async () => '{"choices":[{"message":{"content":"pong"}}]}' }
   }
   const report = await runDiagnostics(baseDeps({ apiKey: 'sk-abcdef123456', fetchImpl: fakeFetch }))
   const llm = report.checks.find((c) => c.id === 'llm-endpoint')

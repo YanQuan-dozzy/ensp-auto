@@ -13,6 +13,14 @@ export interface UseTopoFinderArgs {
   importTopoPath: (filePath: string) => Promise<TopoImportPayload | null>
 }
 
+function importSummary({ report }: TopoImportPayload, filePath?: string): string {
+  const source = filePath ? ` ${filePath}` : ''
+  const summary = `已导入${source}，共 ${report.devices} 台设备、${report.links} 条链路。`
+  if (!report.warnings.length) return summary
+  const more = report.warnings.length > 1 ? `，另有 ${report.warnings.length - 1} 条警告` : ''
+  return `${summary}${report.warnings[0]}${more}。`
+}
+
 export interface TopoFinderApi {
   importNotice: string
   setImportNotice: (msg: string) => void
@@ -40,8 +48,7 @@ export function useTopoFinder(args: UseTopoFinderArgs): TopoFinderApi {
       setImportNotice('已取消或导入失败')
       return
     }
-    const w = r.report.warnings.length ? `（${r.report.warnings.length} 条警告）` : ''
-    setImportNotice(`已导入 ${r.report.devices} 设备 / ${r.report.links} 链路${w}；文件层在其他来源之上优先。`)
+    setImportNotice(importSummary(r))
   }, [importTopology])
 
   const openFinder = useCallback(async () => {
@@ -68,8 +75,7 @@ export function useTopoFinder(args: UseTopoFinderArgs): TopoFinderApi {
         setImportNotice(`导入失败或文件无法解析：${filePath}`)
         return
       }
-      const w = r.report.warnings.length ? `（${r.report.warnings.length} 条警告）` : ''
-      setImportNotice(`已导入 ${filePath}（${r.report.devices} 设备 / ${r.report.links} 链路${w}）。`)
+      setImportNotice(importSummary(r, filePath))
     },
     [importTopoPath]
   )

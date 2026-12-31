@@ -19,7 +19,7 @@ export interface SshTarget {
  */
 export function openChannel(
   target: DeviceTarget,
-  opts: { timeoutMs: number; ssh: SshTarget }
+  opts: { timeoutMs: number; ssh: SshTarget; signal?: AbortSignal }
 ): Promise<ByteChannel> {
   if (target.transport === 'ssh') {
     return connectSsh({
@@ -27,10 +27,11 @@ export function openChannel(
       port: opts.ssh.port,
       username: opts.ssh.username,
       auth: opts.ssh.auth,
+      signal: opts.signal,
       readyTimeoutMs: opts.timeoutMs
     })
   }
-  return connectTcp(target.host, target.port, opts.timeoutMs)
+  return connectTcp(target.host, target.port, opts.timeoutMs, opts.signal)
 }
 
 export type { ByteChannel }

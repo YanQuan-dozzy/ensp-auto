@@ -283,15 +283,26 @@ interface DeviceOutcome {
 async function runSteps(steps: TaskStep[], ctx: ToolContext): Promise<DeviceOutcome[]> {
   const outcomes: DeviceOutcome[] = []
   for (const step of steps) {
-    const r = await applyConfig.handler(
-      {
-        deviceId: step.deviceId,
-        commands: step.commands,
-        description: step.description,
-        ...(step.expectation ? { expectation: step.expectation as Expectation } : {})
-      },
-      ctx
-    )
+    if (ctx.signal?.aborted) break
+    let r: ToolResult
+    try {
+      r = await applyConfig.handler(
+        {
+          deviceId: step.deviceId,
+          commands: step.commands,
+          description: step.description,
+          ...(step.expectation ? { expectation: step.expectation as Expectation } : {})
+        },
+        ctx
+      )
+    } catch (error) {
+      // 单台设备异常仍需保留此前的快照和结果。
+      outcomes.push({
+        deviceId: step.deviceId, ok: false, applied: 0,
+        error: { code: 'UNKNOWN', message: error instanceof Error ? error.message : String(error) }
+      })
+      continue
+    }
     // F5：快照 ID 在 apply_config 的 data 里（成功与失败路径都带），必须一并汇总 ——
     // 否则多台设备任一失败时，前序已成功的设备无从整体回收（只能手动逐台 restore_snapshot）。
     const data = r.data as { applied?: unknown[]; verified?: boolean; snapshotId?: string } | undefined
@@ -314,7 +325,14 @@ async function runVerifies(
   if (!pairs?.length) return []
   const results: Array<{ from: string; target: string; verdict: string }> = []
   for (const p of pairs) {
-    const r = await verifyPing.handler({ from: p.from, target: p.target }, ctx)
+    if (ctx.signal?.aborted) break
+    let r: ToolResult
+    try {
+      r = await verifyPing.handler({ from: p.from, target: p.target }, ctx)
+    } catch {
+      results.push({ from: p.from, target: p.target, verdict: 'error' })
+      continue
+    }
     results.push({
       from: p.from,
       target: p.target,
@@ -359,6 +377,7 @@ function withAutoCapture<A>(
   handler: (args: A, ctx: ToolContext) => Promise<ToolResult>
 ): (args: A, ctx: ToolContext) => Promise<ToolResult> {
   return async (args, ctx) => {
+    if (ctx.signal?.aborted) return fail('ABORTED', '任务已停止', { ms: 0 })
     const mcp = ctx.mcp
     if (!mcp || ctx.settings.wireshark?.autoCapture !== true) return handler(args, ctx)
     const session = await startCapture(mcp, label)
@@ -396,13 +415,23 @@ function finish(
   t0: number,
   outcomes: DeviceOutcome[],
   verifies: Array<{ from: string; target: string; verdict: string }>,
-  hasConfig: boolean
+  signal?: AbortSignal
 ): ToolResult {
   const failed = outcomes.filter((o) => !o.ok)
-  const allOk = failed.length === 0
   const meta = { ms: Date.now() - t0 }
   const snapshots = snapshotsOf(outcomes)
-  if (!allOk) {
+  const unreachable = verifies.filter((v) => v.verdict !== 'reachable')
+  if (signal?.aborted || (!failed.length && unreachable.length)) {
+    return {
+      ok: false,
+      error: signal?.aborted
+        ? { code: 'ABORTED', message: '任务已停止，已下发的配置仍可能生效，请核对各设备结果' }
+        : { code: 'VERIFY_FAILED', message: '配置已下发，收尾连通性验证未通过' },
+      data: { devices: outcomes, verifies, snapshots, allConnected: false } as never,
+      meta
+    }
+  }
+  if (failed.length) {
     return {
       ok: false,
       error: { code: 'TASK_FAILED', message: `任务执行失败：${failed.map((f) => `${f.deviceId}(${f.error?.message ?? 'failed'})`).join('；')}` },
@@ -414,7 +443,7 @@ function finish(
     {
       devices: outcomes,
       snapshots,
-      ...(hasConfig ? { appliedDevices: outcomes.filter((o) => o.applied > 0).length } : {}),
+      appliedDevices: outcomes.filter((o) => o.applied > 0).length,
       ...(verifies.length ? { verifies, allConnected: verifies.every((v) => v.verdict === 'reachable') } : {})
     } as never,
     meta
@@ -453,6 +482,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planPcConnectivity((args.checks ?? []) as PcPair[]), t0)
         if (!built.ok) return built.result
         const verifies = await runVerifies(built.plan.verifyPairs, ctx)
+        if (ctx.signal?.aborted) return fail('ABORTED', '连通性验证已停止', { ms: Date.now() - t0 })
         const unreachable = verifies.filter((v) => v.verdict !== 'reachable')
         if (unreachable.length) {
           return {
@@ -473,7 +503,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planOspf(routers), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       case 'vlan': {
         const switches = (args.switches ?? []) as VlanSwitchSpec[]
@@ -481,7 +511,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planVlan(switches), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       case 'dhcp': {
         const spec = args as unknown as DhcpSpec & { server: string; bindings?: Array<{ vlanif: number }> }
@@ -499,8 +529,8 @@ export const executeTask: ToolSpec<{
         )
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        const verifies = await runVerifies(built.plan.verifyPairs, ctx)
-        return finish(t0, outcomes, verifies, true)
+        const verifies = outcomes.every((o) => o.ok) ? await runVerifies(built.plan.verifyPairs, ctx) : []
+        return finish(t0, outcomes, verifies, ctx.signal)
       }
       case 'static_route': {
         const routers = (args.routers ?? []) as StaticRouteSpec[]
@@ -508,7 +538,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planStaticRoute(routers), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       case 'rip': {
         const routers = (args.routers ?? []) as RipRouterSpec[]
@@ -516,7 +546,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planRip(routers), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       case 'acl_nat': {
         const devices = (args.devices ?? []) as AclNatSpec[]
@@ -524,7 +554,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planAclNat(devices), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       case 'eth_trunk': {
         const devices = (args.devices ?? []) as EthTrunkSpec[]
@@ -532,7 +562,7 @@ export const executeTask: ToolSpec<{
         const built = withPlan(() => planEthTrunk(devices), t0)
         if (!built.ok) return built.result
         const outcomes = await runSteps(built.plan.steps, ctx)
-        return finish(t0, outcomes, [], true)
+        return finish(t0, outcomes, [], ctx.signal)
       }
       default:
         return fail('BAD_PARAM', `不支持的任务类型：${(args as { task?: string }).task}`, { ms: Date.now() - t0 })
@@ -580,8 +610,11 @@ export const batchConfigure: ToolSpec<{
   },
   handler: withAutoCapture('batch_configure', async (args, ctx) => {
     const t0 = Date.now()
-    if (!(args.devices ?? []).length) {
+    if (!Array.isArray(args.devices) || args.devices.length === 0) {
       return fail('BAD_PARAM', 'devices 不能为空', { ms: Date.now() - t0 })
+    }
+    if (args.devices.some((d) => typeof d?.deviceId !== 'string' || !d.deviceId.trim())) {
+      return fail('BAD_PARAM', '批量配置的每一项均需指定设备 ID', { ms: Date.now() - t0 })
     }
     const steps = args.devices.map((d) => ({
       deviceId: d.deviceId,
@@ -593,6 +626,15 @@ export const batchConfigure: ToolSpec<{
     const succeeded = outcomes.filter((o) => o.ok).length
     const failed = outcomes.filter((o) => !o.ok)
     const snapshots = snapshotsOf(outcomes)
+    if (ctx.signal?.aborted) {
+      return {
+        ok: false,
+        error: { code: 'ABORTED', message: '批量配置已停止，尚未开始的设备已跳过' },
+        data: { total: steps.length, succeeded, failed, devices: outcomes, snapshots,
+          skipped: steps.slice(outcomes.length).map((step) => step.deviceId) } as never,
+        meta: { ms: Date.now() - t0 }
+      }
+    }
     if (failed.length) {
       return {
         ok: false,

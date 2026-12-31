@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { createTerminalWriter } from './terminalWriter'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import '@xterm/xterm/css/xterm.css'
@@ -7,7 +8,6 @@ import type { TerminalBufferPayload, TerminalClearPayload, TerminalDataPayload }
 import type { Encoding } from '@shared/types'
 import { createStreamDecoder } from '@shared/terminal-decode'
 import { useApp } from '@/stores/app'
-import { Empty, IconTerminal } from '@/components/ui'
 import { readTerminalFont, readXtermTheme } from './xtermTheme'
 import { matchesShortcut, terminalPassthroughShortcuts } from '@/features/shortcuts/shortcutsData'
 
@@ -45,7 +45,7 @@ export function TerminalPane(): React.ReactNode {
   const replayRef = useRef<((reset: boolean) => void) | null>(null)
 
   const activeDeviceId = useApp((s) => s.activeDeviceId)
-  const devices = useApp((s) => s.devices)
+  const device = useApp((s) => s.devices.find((d) => d.id === s.activeDeviceId))
   const theme = useApp((s) => s.settings.theme)
   const echoAgentCommands = useApp((s) => s.settings.terminalEchoAgentCommands)
 
@@ -57,8 +57,6 @@ export function TerminalPane(): React.ReactNode {
   }, [echoAgentCommands])
 
   const [queuedNotice, setQueuedNotice] = useState<string | null>(null)
-
-  const device = devices.find((d) => d.id === activeDeviceId)
 
   // 建立 / 切换终端实例
   useEffect(() => {
@@ -104,10 +102,23 @@ export function TerminalPane(): React.ReactNode {
 
     const welcome = `\x1b[38;5;245m已连接到 ${activeDeviceId}\x1b[0m`
 
+    const output = createTerminalWriter(term, () => {
+      setQueuedNotice('输出速度过快，正在恢复最近的终端记录')
+      replayRef.current?.(true)
+    })
+
+    let lastCols = 0
+    let lastRows = 0
     const safeFit = (): void => {
+      if (!host.clientWidth || !host.clientHeight) return
       try {
         fit.fit()
-        void window.api.terminal.resize(activeDeviceId, term.cols, term.rows)
+        if (term.cols === lastCols && term.rows === lastRows) return
+        lastCols = term.cols
+        lastRows = term.rows
+        void window.api.terminal.resize(activeDeviceId, term.cols, term.rows).catch(() => {
+          lastCols = lastRows = 0
+        })
       } catch {
         /* 容器尚未布局完成时忽略 */
       }
@@ -128,10 +139,10 @@ export function TerminalPane(): React.ReactNode {
       if (fromAgent && !echoRef.current) return
       if (fromAgent && !lastFromAgent.current) {
         // 代理下发的命令：以代理色标注来源，设备自身的回显紧随其后
-        term.write('\r\n\x1b[38;5;183m⟨agent⟩\x1b[0m ')
+        output.write('\r\n\x1b[38;5;183m⟨agent⟩\x1b[0m ')
       }
       lastFromAgent.current = fromAgent
-      term.write(text)
+      output.write(text)
     }
 
     /** latin1 字符串 → 原始字节（一 code unit = 一字节） */
@@ -144,9 +155,27 @@ export function TerminalPane(): React.ReactNode {
     // —— 数据通道：先订阅（未就绪时暂存），回放快照后再放行 ——
     let disposed = false
     let live = false
+    let lastSeq = 0
+    let pendingBytes = 0
     /** 重画代次：并发重画只有最后一次算数，在途的旧重画作废 */
     let replayId = 0
     const pending: TerminalDataPayload[] = []
+    const bufferEvent = (p: TerminalDataPayload): void => {
+      pending.push(p)
+      pendingBytes += p.chunk.byteLength
+      // 拉快照期间的事件同样需要限流，保留最新片段并告知用户。
+      if (pending.length > 1024 || pendingBytes > 512 * 1024) {
+        while (pending.length > 1 && (pending.length > 1024 || pendingBytes > 512 * 1024)) {
+          pendingBytes -= pending.shift()!.chunk.byteLength
+        }
+        setQueuedNotice('终端回放期间输出过多，已保留最近的记录')
+      }
+    }
+    const applyEvent = (p: TerminalDataPayload): void => {
+      if (p.seq <= lastSeq) return
+      lastSeq = p.seq
+      writeChunk(p.chunk, p.fromAgent, p.encoding)
+    }
 
     /**
      * 用主进程的回放缓冲重建画面（挂载时 + 回显编码变化时）。
@@ -157,8 +186,6 @@ export function TerminalPane(): React.ReactNode {
     const replay = async (reset: boolean): Promise<void> => {
       const myId = ++replayId
       live = false
-      pending.length = 0
-
       let snap: TerminalBufferPayload | null = null
       try {
         snap = await window.api.terminal.buffer(activeDeviceId)
@@ -167,9 +194,9 @@ export function TerminalPane(): React.ReactNode {
       }
       if (disposed || myId !== replayId) return
 
-      if (reset) {
-        term.reset()
-        term.writeln(welcome)
+      if (reset && snap) {
+        output.reset()
+        output.write(welcome + '\r\n')
         // 画面被清空，本地回显与「上一段是否来自代理」的记号也一并归零，
         // 否则后续第一段代理输出会被少画一个 ⟨agent⟩ 前缀
         localEchoRef.current = 0
@@ -179,25 +206,22 @@ export function TerminalPane(): React.ReactNode {
         decoder = createStreamDecoder(snap.encoding)
         appliedEncRef.current = snap.encoding
         for (const seg of snap.segments) writeChunk(latin1ToBytes(seg.data), seg.fromAgent)
-        live = true
-        // 快照期间到达的实时段：只写水位之后的，避免同一段内容被写两遍
-        for (const p of pending) {
-          if (p.seq > snap.seq) writeChunk(p.chunk, p.fromAgent, p.encoding)
-        }
-      } else {
-        live = true
-        for (const p of pending) writeChunk(p.chunk, p.fromAgent, p.encoding)
+        lastSeq = snap.seq
       }
+      live = true
+      for (const p of pending) applyEvent(p)
       pending.length = 0
+      pendingBytes = 0
     }
     replayRef.current = (reset: boolean): void => void replay(reset)
 
     const offData = window.api.on<TerminalDataPayload>(EVENT.terminalData, (payload) => {
       if (payload.deviceId !== activeDeviceId) return
       if (!live) {
-        pending.push(payload)
+        bufferEvent(payload)
         return
       }
+      if (payload.seq <= lastSeq) return
       if (payload.encoding !== decoder.encoding) {
         // 回显编码变了（自动探测刚锁定 GBK，或用户改了设置）：
         // 旧画面是拿旧编码解出来的，只有整屏重画才能修掉。
@@ -205,24 +229,38 @@ export function TerminalPane(): React.ReactNode {
         appliedEncRef.current = payload.encoding
         void replay(true)
         // replay 已同步把 live 置回 false，这一段会进 pending，由重画后的水位判断写入
-        pending.push(payload)
+        bufferEvent(payload)
         return
       }
-      writeChunk(payload.chunk, payload.fromAgent)
+      applyEvent(payload)
     })
 
     const offClosed = window.api.on<{ deviceId: string; reason: string }>(
       EVENT.terminalClosed,
       (payload) => {
         if (payload.deviceId !== activeDeviceId || !termRef.current) return
-        term.writeln(`\r\n\x1b[38;5;203m连接已断开：${payload.reason}\x1b[0m`)
+        replayId++
+        live = true
+        for (const p of pending) applyEvent(p)
+        pending.length = 0
+        pendingBytes = 0
+        lastSeq = 0 // 同设备重连后序号重新从 1 起算
+        output.write(`\r\n\x1b[38;5;203m连接已断开：${payload.reason}\x1b[0m\r\n`)
       }
     )
 
     // 清屏：主进程已清回放缓冲，画面只能由这里清（xterm 活在渲染层）
     const offClear = window.api.on<TerminalClearPayload>(EVENT.terminalClear, (payload) => {
       if (payload.deviceId !== activeDeviceId) return
-      term.write('\x1b[2J\x1b[3J\x1b[H')
+      // 先作废在途回放，否则清屏后晚到的旧快照又会把内容画回来。
+      replayId++
+      pending.length = 0
+      pendingBytes = 0
+      lastSeq = payload.seq
+      live = true
+      decoder = createStreamDecoder(appliedEncRef.current || decoder.encoding)
+      output.reset()
+      setQueuedNotice(null)
       localEchoRef.current = 0
       lastFromAgent.current = false
     })
@@ -232,20 +270,20 @@ export function TerminalPane(): React.ReactNode {
     const echoLocally = (data: string): void => {
       if (/[\r\n]/.test(data)) {
         // 提交这一行：先清掉本地回显行，交由设备执行时回显真实命令行，避免两行重影
-        if (localEchoRef.current > 0) term.write('\x1b[2K\r')
+        if (localEchoRef.current > 0) output.write('\x1b[2K\r')
         localEchoRef.current = 0
         return
       }
       if (data === '\x7f' || data === '\b') {
         if (localEchoRef.current > 0) {
-          term.write('\b \b')
+          output.write('\b \b')
           localEchoRef.current -= 1
         }
         return
       }
       // 只回显可打印字符；Ctrl+C 之类的控制键不回显
       if (/^[\x20-\x7e]+$/.test(data)) {
-        term.write(data)
+        output.write(data)
         localEchoRef.current += data.length
       }
     }
@@ -254,19 +292,29 @@ export function TerminalPane(): React.ReactNode {
       void window.api.terminal
         .write(activeDeviceId, data)
         .then((r) => {
-          if (r.queued) {
+          if (disposed) return
+          if (!r.accepted) {
+            setQueuedNotice(r.error ?? '设备未接收输入，请检查连接后重试')
+          } else if (r.suppressEcho) {
+            setQueuedNotice(r.pendingLine ? '末行未提交，请按回车继续' : null)
+          } else if (r.pendingLine) {
+            localEchoRef.current = 0
+            setQueuedNotice('末行未提交，可继续编辑并按回车发送')
+          } else if (r.queued) {
             echoLocally(data)
             setQueuedNotice(
               /[\r\n]/.test(data)
-                ? '命令已入队，将在代理命令之后按顺序执行'
-                : '代理执行中：按键已暂存，回车后按顺序执行'
+                ? '命令已提交，将按顺序执行'
+                : '设备忙，按键已暂存，回车后按顺序执行'
             )
           } else {
             localEchoRef.current = 0
             setQueuedNotice(null)
           }
         })
-        .catch(() => setQueuedNotice(null))
+        .catch(() => {
+          if (!disposed) setQueuedNotice('终端输入发送失败，请检查设备连接')
+        })
     })
 
     /**
@@ -290,7 +338,7 @@ export function TerminalPane(): React.ReactNode {
     })
     ro.observe(host)
 
-    term.writeln(welcome)
+    output.write(welcome + '\r\n')
     void replay(false)
 
     return () => {
@@ -309,6 +357,7 @@ export function TerminalPane(): React.ReactNode {
         cancelAnimationFrame(fitRaf)
         fitRaf = null
       }
+      output.dispose()
       term.dispose()
       termRef.current = null
       fitRef.current = null
@@ -342,18 +391,7 @@ export function TerminalPane(): React.ReactNode {
     replayRef.current?.(true)
   }, [device?.encoding])
 
-  if (!activeDeviceId) {
-    return (
-      <Empty
-        icon={<IconTerminal size={26} />}
-      >
-        <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>未连接设备终端</span>
-        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', maxWidth: 300 }}>
-          在左侧设备列表中点击「连接」，或在右侧让 AI 代理自动扫描并连接设备，即可在此打开实时命令行。
-        </span>
-      </Empty>
-    )
-  }
+  if (!activeDeviceId) return null
 
   return (
     <div className="stage">

@@ -157,7 +157,7 @@ export interface AppState {
   refreshTopology: () => Promise<void>
   /** v2.29：写入/推进拓扑加载进度（null = 收尾，进度条消失） */
   setTopoLoading: (p: TopoLoadProgress | null) => void
-  saveManualTopology: (input: { nodes: TopologyNode[]; links: TopologyLink[] }) => Promise<void>
+  saveManualTopology: (input: { nodes: TopologyNode[]; links: TopologyLink[] }) => Promise<boolean>
   /**
    * v2.31：把全部设备坐标恢复成 eNSP 工程里的原始摆布（`srcX`/`srcY`）。
    *
@@ -193,11 +193,12 @@ export interface AppState {
   retryStartup: () => void
 
   loadSessions: () => Promise<void>
+  invalidateSessionView: () => void
   newSession: () => void
   /** 从历史节点「换路重走」：载入该会话视图并设置回溯起点 */
   continueFrom: (rootId: string, node: SessionNode) => Promise<void>
   /** v2.2：进入旧会话 —— 载入完整消息流，后续发送追加到该会话尾部 */
-  openSession: (rootId: string) => Promise<void>
+  openSession: (rootId: string) => Promise<boolean>
   /** v2.2：删除会话（删的是当前活跃会话时同步清空视图） */
   deleteSession: (rootId: string) => Promise<void>
   /** v2.2：重命名会话标题 */
@@ -231,7 +232,7 @@ export interface AppState {
   /** F11 回放：高亮当前步骤操作的设备（null = 不高亮） */
   setTopoHighlight: (deviceId: string | null) => void
 
-  send: (text: string) => Promise<void>
+  send: (text: string, options?: { regenerate?: boolean; reuseRoot?: boolean }) => Promise<void>
   /** v1.5：附件导入（弹框 / 按路径）与移除；导入后由主进程复制归档 */
   pickAttachments: () => Promise<void>
   importAttachmentPaths: (paths: string[]) => Promise<void>
@@ -264,7 +265,7 @@ export interface AppState {
   clearConversation: () => void
 
   setTheme: (theme: 'dark' | 'light') => Promise<void>
-  updateSettings: (patch: Partial<Settings>) => Promise<void>
+  updateSettings: (patch: Partial<Settings>) => Promise<{ ok: true } | { ok: false; error: string }>
   /** v1.5：密钥按档案分档；key 传空串 = 清除该档密钥 */
   setProfileKey: (profileId: string, key: string) => Promise<void>
 

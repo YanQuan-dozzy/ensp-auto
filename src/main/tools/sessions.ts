@@ -1,4 +1,4 @@
-import fs from 'node:fs'
+import { reportPath } from '../core/fs/report-path'
 import path from 'node:path'
 import { buildJson, buildMarkdown } from '../core/session-tree/report'
 import { atomicWriteFileSync } from '../core/fs/atomic'
@@ -25,14 +25,14 @@ export function collectSessionReport(
   const meta = store.list().find((m) => m.id === rootId)
   if (!meta) throw new Error(`会话不存在：${rootId}`)
   const nodes = store.getTree(rootId)
+  if (!nodes.length) throw new Error('未读取到会话记录，请检查会话文件')
   const body = format === 'json' ? buildJson(meta, nodes) : buildMarkdown(meta, nodes)
 
   // T5.3 / R48：导出目录名与其它文件名走同一套规则（含 Windows 保留名与结尾点）
   const safe = safeFileName(meta.title, { fallback: 'session', maxLen: 40 })
   const ext = format === 'json' ? 'json' : 'md'
   const dir = path.join(exportsDir, safe)
-  fs.mkdirSync(dir, { recursive: true })
-  const file = path.join(dir, `${safe}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.${ext}`)
+  const file = reportPath(dir, safe, ext)
   // D15（PERF-MEM-REVIEW-2026-09-29 §五）：必须走原子写。
   // 报告**紧接着就会被 read_attachment 读回喂给模型** —— 裸 writeFileSync 在
   // 写到一半时崩掉/被杀，留下半截文件会被当成正文读进上下文（且没有任何
@@ -52,8 +52,7 @@ export function collectSessionReport(
 export function writeCompareReport(exportsDir: string, title: string, markdown: string): { path: string } {
   const safe = safeFileName(title, { fallback: 'session', maxLen: 40 })
   const dir = path.join(exportsDir, safe)
-  fs.mkdirSync(dir, { recursive: true })
-  const file = path.join(dir, `${safe}-compare-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.md`)
+  const file = reportPath(dir, `${safe}-compare`, 'md')
   // 同上：对比报告也是给模型读回的文件，裸写会留下半截正文
   atomicWriteFileSync(file, markdown)
   return { path: file }
@@ -79,7 +78,7 @@ export const listSessions: ToolSpec<Record<string, never>> = {
 export const exportSessionReport: ToolSpec<{ rootId: string; format?: 'md' | 'json' }> = {
   name: 'export_session_report',
   description:
-    '把指定会话导出为报告文件（markdown 或 json），写入应用导出目录，返回文件路径' +
+    '把指定会话的实验过程、故障诊断和逐次验收结果导出为报告文件（markdown 或 json），写入应用导出目录，返回文件路径' +
     '（需要看内容时用 read_attachment 按行读回该路径）。先 list_sessions 拿到 rootId。',
   risk: 'read',
   scope: 'local',

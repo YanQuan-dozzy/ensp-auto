@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { useApp } from '@/stores/app'
 import { newMcpServerId } from '@shared/profiles'
+import { formatMcpArgs, parseMcpArgs } from '@shared/mcp-import'
 import type { McpServerConfig, McpServerStatus } from '@shared/types'
 import { useEscLayer } from '@/features/shortcuts/useEscLayer'
 import { Row, Section } from '@/components/settings-kit'
@@ -89,16 +90,16 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
   useEscLayer(onClose, !importOpen)
 
   /** 写服务器列表（主进程会按新列表重连，幂等） */
-  const commit = async (next: McpServerConfig[], tip: string): Promise<void> => {
-    await updateSettings({ mcp: { ...useApp.getState().settings.mcp, servers: next } })
-    setNotice(tip)
-    void sync()
+  const commit = async (next: McpServerConfig[], tip: string) => {
+    const result = await updateSettings({ mcp: { ...useApp.getState().settings.mcp, servers: next } })
+    setNotice(result.ok ? tip : result.error)
+    return result
   }
 
   const startEdit = (cfg: McpServerConfig): void => {
     setEditingId(cfg.id)
     setDraft({ ...cfg })
-    setArgsText(cfg.args.join(' '))
+    setArgsText(formatMcpArgs(cfg.args))
     setNotice('')
   }
 
@@ -109,12 +110,19 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
   }
 
   const saveDraft = async (): Promise<void> => {
+    let args: string[]
+    try {
+      args = draft.transport === 'stdio' ? parseMcpArgs(argsText) : []
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : String(error))
+      return
+    }
     const cfg: McpServerConfig = {
       ...draft,
       name: draft.name.trim(),
       url: draft.url.trim(),
       command: draft.command.trim(),
-      args: argsText.trim() ? argsText.trim().split(/\s+/) : []
+      args
     }
     if (!cfg.name) {
       setNotice('请填写服务器名称')
@@ -126,16 +134,16 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
     }
     const list = latestServers()
     const next = editingId ? list.map((s) => (s.id === editingId ? cfg : s)) : [...list, cfg]
-    await commit(next, editingId ? '已保存修改' : '已添加服务器')
-    resetDraft()
+    const result = await commit(next, editingId ? '已保存修改' : '已添加服务器')
+    if (result.ok) resetDraft()
   }
 
   const remove = async (id: string): Promise<void> => {
-    await commit(
+    const result = await commit(
       latestServers().filter((s) => s.id !== id),
       '已删除服务器（连接已断开）'
     )
-    if (editingId === id) resetDraft()
+    if (result.ok && editingId === id) resetDraft()
   }
 
   const toggle = async (cfg: McpServerConfig, enabled: boolean): Promise<void> => {
@@ -170,9 +178,10 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
     imported: McpServerConfig[],
     warnings: string[]
   ): Promise<void> => {
+    const result = await commit([...latestServers(), ...imported], `已从 JSON 导入 ${imported.length} 台服务器`)
+    if (!result.ok) throw new Error(result.error)
     setImportOpen(false)
     setImportNotes(warnings)
-    await commit([...latestServers(), ...imported], `已从 JSON 导入 ${imported.length} 台服务器`)
   }
 
   return (
@@ -398,7 +407,7 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
                 <>
                   <Row
                     title="启动命令"
-                    desc="按空格拆分参数；命令需在 PATH 中或写绝对路径。"
+                    desc="参数用空格分隔。路径含空格时可输入 JSON 字符串数组。"
                     stacked
                     control={
                       <div className="set-ctl-line">
@@ -462,7 +471,7 @@ export function McpDialog({ onClose }: { onClose: () => void }): ReactNode {
         <McpImportDialog
           existing={servers}
           onCancel={() => setImportOpen(false)}
-          onImported={(list, warnings) => void importServers(list, warnings)}
+          onImported={importServers}
         />
       ) : null}
     </div>

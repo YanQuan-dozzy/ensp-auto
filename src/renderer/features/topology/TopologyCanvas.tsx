@@ -19,7 +19,7 @@ import '@xyflow/react/dist/style.css'
 import { useApp } from '@/stores/app'
 import type { TopologyLink, TopologyNode, TopologyRole, TopologyPortOffset } from '@shared/types'
 import { withPortOffset, type PortOffsetSide } from '@shared/topology-ports'
-import { computeAutoLayout, computeBlockBoxes, layoutTopology, sourcePosOf, LAYOUT_GRID } from './autoLayout'
+import { autoLayoutNodes, computeBlockBoxes, layoutTopology, LAYOUT_GRID } from './autoLayout'
 import { alignNodeSizes } from './layoutGrid'
 import { planRoutes, buildRowModel } from './topoRouting'
 import { assignLinkPorts } from './portSlots'
@@ -134,15 +134,6 @@ function FlowInner(): ReactNode {
     [topology.nodes, nodeSizes]
   )
 
-  const manualNodes = useMemo(
-    () => topology.nodes.filter((n) => n.source === 'manual'),
-    [topology]
-  )
-  const manualLinks = useMemo(
-    () => topology.links.filter((l) => l.source === 'manual'),
-    [topology]
-  )
-
   /**
    * 行模型（v2.32「像图片那样接线」）：连接点方位的**权威判据** —— 同层（兄弟）走左右、
    * 跨层（父/子）走上下。必须与走线内核里的 `buildRowModel` 同源：内核用行号决定打法
@@ -243,30 +234,14 @@ function FlowInner(): ReactNode {
     (linkId: string, side: PortOffsetSide, index: number, offset: TopologyPortOffset) => {
       const link = topology.links.find((l) => l.id === linkId)
       if (!link) return
-      const identity = linkIdentity(link)
-      const existing = manualLinks.find((l) => linkIdentity(l) === identity)
-      const portOffsets = withPortOffset(existing?.portOffsets, side, index, offset)
-      const entry: TopologyLink = existing
-        ? { ...existing, portOffsets }
-        : {
-            id: link.id,
-            from: link.from,
-            to: link.to,
-            source: 'manual',
-            portOffsets,
-            ...(link.label ? { label: link.label } : {}),
-            ...(link.lineKey ? { lineKey: link.lineKey } : {}),
-            ...(link.lineType ? { lineType: link.lineType } : {})
-          }
-      const nextLinks = existing
-        ? manualLinks.map((l) => (linkIdentity(l) === identity ? entry : l))
-        : [...manualLinks, entry]
+      const portOffsets = withPortOffset(link.portOffsets, side, index, offset)
+      const entry: TopologyLink = { ...link, source: 'manual', portOffsets }
       setEdges((es) =>
         es.map((e) => (e.id === linkId ? { ...e, data: { ...e.data, offsets: portOffsets } } : e))
       )
-      void saveManual({ nodes: manualNodes, links: nextLinks })
+      void saveManual({ nodes: [], links: [entry] })
     },
-    [topology.links, manualLinks, manualNodes, saveManual]
+    [topology.links, saveManual]
   )
 
   // 拓扑数据变化（刷新 / 合并 / 加载 / 手动保存）或回放高亮变化时重建画布。
@@ -282,7 +257,7 @@ function FlowInner(): ReactNode {
         onLabelCommit: commitLabelOffset
       })
     )
-  }, [topology, roleOf, positionsOf, topoHighlightDeviceId, portSlots, routeModel, commitLabelOffset])
+  }, [topology, roleOf, positionsOf, topoHighlightDeviceId, portSlots, linkPorts, routeModel, commitLabelOffset])
 
   /**
    * 拓扑加载进度收尾（v2.29）—— 画布首帧画完后清掉进度条。
@@ -321,8 +296,6 @@ function FlowInner(): ReactNode {
     topology,
     flowNodes: nodes,
     flowEdges: edges,
-    manualNodes,
-    manualLinks,
     saveManual,
     removeTopology,
     endDrag: () => setDragging(false),
@@ -474,7 +447,6 @@ function FlowInner(): ReactNode {
       // 自环（起点＝终点）无意义，丢弃避免生成坏边
       if (!conn.source || !conn.target || conn.source === conn.target) return
       // 同设备对允许并接多条线（eNSP 里两台设备可以连多根线缆）：不再按设备对互斥。
-      const baseLinks = topology.links.filter((l) => l.source === 'manual')
       // Date.now() 在同一毫秒内不唯一，而 lineKey 必须唯一 —— 否则并接的两条手动线
       // 会共用同一个「线标识」，在手动层里互相顶掉。故加进程内自增序号。
       const linkId = `m-${Date.now()}-${(manualLineSeq += 1)}`
@@ -492,9 +464,9 @@ function FlowInner(): ReactNode {
       setEdges((es) =>
         addEdge({ ...conn, id: linkId, type: 'topo', data: { label: '手动连线', identity: linkIdentity(link) } }, es)
       )
-      void saveManual({ nodes: manualNodes, links: [...baseLinks, link] })
+      void saveManual({ nodes: [], links: [link] })
     },
-    [editing.locked, topology, manualNodes, saveManual]
+    [editing.locked, saveManual]
   )
 
   const addNode = useCallback(() => {
@@ -510,30 +482,20 @@ function FlowInner(): ReactNode {
       x: 160 + Math.random() * 260,
       y: 160 + Math.random() * 200
     }
-    void saveManual({ nodes: [...manualNodes, node], links: manualLinks })
+    void saveManual({ nodes: [node], links: [] })
     setAddName('')
     editing.setMenu(null)
-  }, [addName, addRole, manualNodes, manualLinks, saveManual])
+  }, [addName, addRole, saveManual])
 
   // —— 自适应布局：布局给的是**设备框中心**，store 也是中心口径，直接写回 ——
   const runAutoLayout = useCallback(() => {
-    const pos = computeAutoLayout(topology.nodes, topology.links, { sourcePos: sourcePosOf(topology.nodes) })
-    const next: TopologyNode[] = topology.nodes.map((n) => {
-      const p = pos.get(n.id)
-      return {
-        id: n.id,
-        name: n.name,
-        role: n.role,
-        ...(n.model ? { model: n.model } : {}),
-        ...(p ? { x: Math.round(p.x), y: Math.round(p.y) } : {}),
-        source: 'manual'
-      }
-    })
+    const next = autoLayoutNodes(topology.nodes, topology.links)
     editing.setMenu(null)
-    void saveManual({ nodes: next, links: manualLinks }).then(() => {
+    void saveManual({ nodes: next, links: [] }).then((saved) => {
+      if (!saved) return
       window.setTimeout(() => fitView({ padding: 0.2, duration: 300, minZoom: READABLE_MIN_ZOOM }), 50)
     })
-  }, [topology.nodes, topology.links, manualLinks, saveManual, fitView])
+  }, [topology.nodes, topology.links, saveManual, editing.setMenu, fitView])
 
   // —— 恢复 eNSP 原始布局（v2.31）——
   // 与「自适应布局」互为反向：它把坐标改回工程文件里的 srcX/srcY。
@@ -581,9 +543,9 @@ function FlowInner(): ReactNode {
       }
       if (next.length === 0) return
       editing.setMenu(null)
-      void saveManual({ nodes: next, links: manualLinks })
+      void saveManual({ nodes: next, links: [] })
     },
-    [topology.nodes, manualLinks, saveManual, editing]
+    [topology.nodes, saveManual, editing]
   )
 
   const menuNode =

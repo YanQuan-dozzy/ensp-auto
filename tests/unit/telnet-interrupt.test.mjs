@@ -1,5 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { getEventListeners } from 'node:events'
 import { TelnetClient } from '../.build/harness.mjs'
 
 /**
@@ -70,6 +71,131 @@ async function connectFake(opts = {}) {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+test('同一任务的排队命令立即一起取消，不中断前面的其他任务，监听器不累积', async (t) => {
+  const { client, chan } = await connectFake()
+  t.after(() => client.close())
+  const active = client.exec('display first')
+  const ac = new AbortController()
+  const queue = Array.from({ length: 50 }, () => client.exec('display queued', { signal: ac.signal }))
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 1)
+  ac.abort()
+  assert.equal(client.queueLength, 1)
+  assert.ok((await Promise.all(queue)).every((r) => r.errorCode === 'ABORTED'))
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0)
+  assert.equal(chan.writtenBufs.length, 1)
+  chan.emit('result\r\n<Huawei>')
+  assert.ok((await active).ok)
+})
+
+test('确认期间拒绝普通命令，取消排队项或预先取消的回答不会解除提示', async (t) => {
+  const { client, chan } = await connectFake()
+  t.after(() => client.close())
+  const ac = new AbortController()
+  const first = client.exec('save')
+  const queued = client.exec('display version', { signal: ac.signal })
+  chan.emit('Continue? [Y/N]:')
+  assert.equal((await first).awaitingConfirm, true)
+  ac.abort()
+  assert.equal(client.queueLength, 0)
+  assert.equal((await queued).errorCode, 'ABORTED')
+  assert.equal((await client.exec('y', { signal: ac.signal })).errorCode, 'ABORTED')
+  assert.equal((await client.exec('display clock')).errorCode, 'BUSY')
+  assert.equal(client.isAwaitingConfirm, true)
+  assert.equal(chan.writtenBufs.length, 1)
+  const answer = client.exec('n')
+  chan.emit('cancelled\r\n<Huawei>')
+  assert.equal((await answer).ok, true)
+})
+
+test('硬超时发送中断，迟到回显重新计算静默期，不污染排队命令', async (t) => {
+  const { client, chan } = await connectFake({ quietMs: 80, stallMs: 1000 })
+  t.after(() => client.close())
+  const active = client.exec('display first', { timeoutMs: 25 })
+  const next = client.exec('display second')
+  assert.equal((await active).errorCode, 'TIMEOUT')
+  assert.equal(chan.writtenBufs.at(-1)[0], 3)
+  await sleep(48)
+  chan.emit('old tail\r\n<Huawei>')
+  await sleep(48)
+  assert.equal(chan.writtenBufs.length, 2)
+  await sleep(60)
+  assert.equal(chan.writtenBufs.at(-1).toString(), 'display second\r\n')
+  chan.emit('new data\r\n<Huawei>')
+  assert.equal((await next).clean, 'new data')
+})
+
+test('输出超限仍等待真实提示符，单个大分片和多次环绕都保留精确的头尾', async (t) => {
+  const { client, chan } = await connectFake({ maxBytes: 8193 })
+  t.after(() => client.close())
+  const first = client.exec('display huge')
+  const second = client.exec('display second')
+  const chunks = ['start' + 'a'.repeat(50000), 'b'.repeat(3999), 'c'.repeat(303), 'z'.repeat(751)]
+  for (const chunk of chunks) chan.emit(chunk)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(chan.writtenBufs.length, 1)
+  const last = '\r\nend\r\n<Huawei>'
+  chan.emit(last)
+  const r = await first
+  const all = chunks.join('') + last
+  assert.equal(r.errorCode, 'TRUNCATED')
+  assert.equal(r.settled, 'prompt')
+  assert.equal(r.raw, all.slice(0, 4096) + all.slice(-4097))
+  await new Promise((resolve) => setImmediate(resolve))
+  chan.emit('fresh\r\n<Huawei>')
+  assert.equal((await second).clean, 'fresh')
+})
+
+test('背压不当作失败，分页写入抛错会关闭连接并结算全部命令', async (t) => {
+  const { client, chan } = await connectFake()
+  t.after(() => client.close())
+  chan.write = () => false
+  const first = client.exec('display a')
+  const second = client.exec('display b')
+  assert.equal(client.queueLength, 2)
+  chan.write = () => { throw new Error('通道断开') }
+  chan.emit('page 1\r\n---- More ----')
+  assert.deepEqual((await Promise.all([first, second])).map((r) => r.errorCode), ['CLOSED', 'CLOSED'])
+  assert.match(client.reason, /通道断开/)
+  assert.equal(client.queueLength, 0)
+})
+
+test('首个大分片中取样窗口从 UTF-8 续字节开始，不能误锁为 GBK', async (t) => {
+  const { client, chan } = await connectFake()
+  t.after(() => client.close())
+  const p = client.exec('display long')
+  const text = '设备'.repeat(15000)
+  chan.emit(text)
+  chan.emit('\r\n<Huawei>')
+  const r = await p
+  assert.equal(client.currentEncoding, 'utf8')
+  assert.equal(r.clean, text)
+})
+
+test('长 ASCII 回显后首次中文跨包，按完整的 GBK 字节判定编码', async (t) => {
+  const { client, chan } = await connectFake()
+  t.after(() => client.close())
+  const p = client.exec('display long')
+  chan.emit('a'.repeat(70000))
+  chan.emit([0xd6])
+  chan.emit([0xd0, 0xce, 0xc4])
+  chan.emit('\r\n<Huawei>')
+  const r = await p
+  assert.match(r.clean, /中文$/)
+  assert.ok(!r.decodeIssues)
+})
+
+test('超出分页次数上限不会误报成功，设备会收到中断键', async (t) => {
+  const { client, chan } = await connectFake({ maxPagingHops: 1 })
+  t.after(() => client.close())
+  const p = client.exec('display pages')
+  chan.emit('page 1\r\n---- More ----')
+  chan.emit('\r\npage 2\r\n---- More ----')
+  const r = await p
+  assert.equal(r.errorCode, 'UNSETTLED')
+  assert.equal(r.ok, false)
+  assert.equal(chan.writtenBufs.at(-1)[0], 3)
+})
 
 // ———————————————————————— D11：abort 发中断序列 ————————————————————————
 

@@ -144,6 +144,42 @@ test('execute_task(dhcp)：池 + vlanif 绑定，收尾 ping 网关', async (t) 
   assert.equal(r.data.allConnected, true)
 })
 
+test('DHCP 本地配置校验通过但网关不可达，任务返回验证失败且仍可取得快照', async () => {
+  const session = { view: 'system', async exec(cmd) {
+    const clean = cmd.startsWith('ping ') ? '3 packet(s) transmitted, 0 packet(s) received, 100% packet loss'
+      : cmd === 'display ip pool' ? 'Pool name : vlan10' : 'sysname Test'
+    return { ok: true, clean, raw: clean, settled: 'prompt', prompt: '[Test]' }
+  } }
+  const result = await executeTask.handler({
+    task: 'dhcp', server: 'd',
+    pools: [{ name: 'vlan10', network: '192.168.10.0', prefix: 24, gateway: '192.168.10.1' }]
+  }, {
+    sessions: { get: () => session }, snapshots: { save: () => ({ id: 'before', complete: true }) },
+    changes: { add() {} }
+  })
+  assert.equal(result.error?.code, 'VERIFY_FAILED')
+  assert.equal(result.data.devices[0].verified, true)
+  assert.equal(result.data.allConnected, false)
+  assert.equal(result.data.snapshots[0].snapshotId, 'before')
+})
+
+test('批量配置中止后不触碰下一台，已完成设备的快照与跳过清单仍可用', async () => {
+  const controller = new AbortController()
+  const contacts = []
+  const session = { view: 'system', exec: async () => ({ ok: true, clean: 'sysname Test', settled: 'prompt' }) }
+  const result = await batchConfigure.handler({
+    devices: ['a', 'b', 'c'].map((deviceId) => ({ deviceId, commands: ['vlan 10'], description: '测试' }))
+  }, {
+    sessions: { get: (id) => { contacts.push(id); return session } },
+    signal: controller.signal, snapshots: { save: () => ({ id: 'a1', complete: true }) },
+    changes: { add() { controller.abort() } }
+  })
+  assert.equal(result.error?.code, 'ABORTED')
+  assert.deepEqual(contacts, ['a'])
+  assert.deepEqual(result.data.skipped, ['b', 'c'])
+  assert.equal(result.data.snapshots[0].snapshotId, 'a1')
+})
+
 test('execute_task(pc_connectivity)：纯验证，不可达时整体失败', async (t) => {
   const { deviceId, ctx, teardown } = await setup([
     {

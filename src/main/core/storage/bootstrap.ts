@@ -46,13 +46,8 @@ export function writeBootstrapStorage(config: BootstrapConfig): void {
   }
   const file = getBootstrapFilePath()
   if (!config.userDataDir) {
-    if (fs.existsSync(file)) {
-      try {
-        fs.unlinkSync(file)
-      } catch {
-        /* 忽略删除异常 */
-      }
-    }
+    // 仅文件不存在可视为已恢复默认。其余失败交回设置界面，避免误报成功并重启。
+    fs.rmSync(file, { force: true })
   } else {
     // N42：引导文件决定「下次启动读哪个数据目录」，半截写入会让整个用户数据「消失」，
     // 必须走原子写（统一口径：唯一临时名 + fsync + rename）

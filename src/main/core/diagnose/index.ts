@@ -6,7 +6,7 @@ import { ENSP_SOURCE_LABEL } from '@shared/types'
 import { activeProfile } from '@shared/profiles'
 import type { ProfileTestResult } from '@shared/api'
 import { locateEnsp } from '../ensp/launcher'
-import { buildProbePlan, classifyHttpStatus, classifyNetworkError } from './probe'
+import { buildProbePlan, classifyModelReply, classifyNetworkError } from './probe'
 
 /**
  * 环境体检。
@@ -132,6 +132,7 @@ export async function probeModelEndpoint(input: {
   if (!plan.ok) return { level: 'fail', detail: plan.detail, hint: plan.hint }
 
   const doFetch = input.fetchImpl ?? fetch
+  const redact = (text: string) => text.replaceAll(apiKey.trim(), '[已隐藏]')
   const t0 = Date.now()
   try {
     const res = await doFetch(plan.url, {
@@ -140,9 +141,10 @@ export async function probeModelEndpoint(input: {
       body: plan.body,
       signal: AbortSignal.timeout(PROBE_TIMEOUT_MS)
     })
+    const body = await res.text()
+    const success = res.status >= 200 && res.status < 300
+    const verdict = classifyModelReply(profile.provider, res.status, success ? body : redact(body))
     const ms = Date.now() - t0
-    const body = await res.text().catch(() => '')
-    const verdict = classifyHttpStatus(res.status, body)
     return {
       level: verdict.level,
       detail: verdict.level === 'ok' ? `通过 ${ms}ms · ${profile.model}` : verdict.detail,
@@ -150,7 +152,11 @@ export async function probeModelEndpoint(input: {
       ms
     }
   } catch (e) {
-    return { ...classifyNetworkError(e), ms: Date.now() - t0 }
+    const err = e as { name?: string; code?: string; cause?: unknown; message?: string }
+    const verdict = classifyNetworkError({
+      code: err?.code, cause: err?.cause, name: err?.name, message: redact(String(err?.message ?? e))
+    })
+    return { ...verdict, ms: Date.now() - t0 }
   }
 }
 

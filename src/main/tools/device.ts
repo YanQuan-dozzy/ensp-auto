@@ -92,10 +92,10 @@ export const connectDevice: ToolSpec<{ port: number; name?: string }> = {
       )
     }
     try {
-      const device = await ctx.sessions.connect(port, args.name)
+      const device = await ctx.sessions.connect(port, args.name, ctx.signal)
       return ok(device, { ms: Date.now() - t0, deviceId: device.id })
     } catch (e) {
-      return fail('NOT_CONNECTED', (e as Error).message, { ms: Date.now() - t0 })
+      return fail(ctx.signal?.aborted ? 'ABORTED' : 'NOT_CONNECTED', (e as Error).message, { ms: Date.now() - t0 })
     }
   }
 }
@@ -218,13 +218,14 @@ export const sshConnect: ToolSpec<{
       const device = await ctx.sessions.connectSsh({
         host,
         port,
+        signal: ctx.signal,
         username: args.username.trim(),
         auth,
         ...(args.name ? { name: args.name } : {})
       })
       return ok(device, { ms: Date.now() - t0, deviceId: device.id })
     } catch (e) {
-      return fail('NOT_CONNECTED', (e as Error).message, { ms: Date.now() - t0 })
+      return fail(ctx.signal?.aborted ? 'ABORTED' : 'NOT_CONNECTED', (e as Error).message, { ms: Date.now() - t0 })
     }
   }
 }

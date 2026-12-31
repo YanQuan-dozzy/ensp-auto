@@ -122,10 +122,11 @@ export class DeviceSession {
     port: number,
     name: string,
     opts: TelnetClientOptions,
-    deps: SessionDeps
+    deps: SessionDeps,
+    signal?: AbortSignal
   ): Promise<{ session: DeviceSession; info: ConnectResult }> {
     const client = new TelnetClient(opts)
-    const info = await client.connect(port)
+    const info = await client.connect(port, signal)
     const session = new DeviceSession(port, deviceIdOf(port), 'telnet', name, client, deps)
     session.encoding = info.encoding
     session.view = info.prompt.view
@@ -139,10 +140,11 @@ export class DeviceSession {
     name: string,
     opts: TelnetClientOptions,
     deps: SessionDeps,
-    sshCredentialId?: string
+    sshCredentialId?: string,
+    signal?: AbortSignal
   ): Promise<{ session: DeviceSession; info: ConnectResult }> {
     const client = new TelnetClient(opts)
-    const info = await client.connectChannel(ch)
+    const info = await client.connectChannel(ch, signal)
     const session = new DeviceSession(
       target.port,
       deviceIdForSsh(target.host, target.port),
@@ -158,7 +160,7 @@ export class DeviceSession {
   }
 
   get isClosed(): boolean {
-    return this.closed
+    return this.closed || this.client.isClosed
   }
 
   get queueLength(): number {
@@ -188,7 +190,8 @@ export class DeviceSession {
     this.agentDepth++
     try {
       const result = await this.client.exec(command, opts)
-      this.view = result.view
+      if (this.isClosed || result.errorCode === 'ABORTED') return result
+      if (result.prompt) this.view = result.view
       this.lastSeenAt = Date.now()
       this.deps.onStateChanged(this.toDevice())
       return result
@@ -198,15 +201,15 @@ export class DeviceSession {
   }
 
   /** 交互通道：xterm 终端走这里 */
-  writeInteractive(data: string): { accepted: boolean; queued: boolean } {
+  writeInteractive(data: string): ReturnType<TelnetClient['writeInteractive']> {
     // v1.8：删除无意义的自赋值（`this.view = this.view`）—— 交互态下 view 由客户端
     // 内部状态机维护，exec 的 view 快照只对命令通道有意义
     return this.client.writeInteractive(data)
   }
 
   /** 终端回放快照（渲染层挂载 xterm 时拉取一次）+ 当前回显编码 */
-  terminalBuffer(): { segments: TerminalBufferSegment[]; encoding: Encoding } {
-    return { segments: this.terminal.snapshot(), encoding: this.client.currentEncoding }
+  terminalBuffer(): { segments: TerminalBufferSegment[]; encoding: Encoding; seq: number } {
+    return { segments: this.terminal.snapshot(), encoding: this.client.currentEncoding, seq: this.terminal.lastSeq }
   }
 
   /**
@@ -227,10 +230,10 @@ export class DeviceSession {
   }
 
   /** 探测并缓存型号 / VRP 版本。失败不致命，只是拿不到默认别名建议 */
-  async probeVersion(): Promise<VersionInfo> {
+  async probeVersion(signal?: AbortSignal): Promise<VersionInfo> {
     try {
-      const r = await this.exec('display version', { timeoutMs: 8000 })
-      if (!r.ok) return {}
+      const r = await this.exec('display version', { timeoutMs: 8000, signal })
+      if (!r.ok || r.awaitingConfirm || this.isClosed || signal?.aborted) return {}
       const info = parseVersion(r.clean)
       if (info.model) this.model = info.model
       if (info.vrpVersion) this.vrpVersion = info.vrpVersion
@@ -248,7 +251,7 @@ export class DeviceSession {
       name: this.name,
       transport: this.transport,
       ...(this.sshCredentialId ? { sshCredentialId: this.sshCredentialId } : {}),
-      connected: !this.closed,
+      connected: !this.isClosed,
       ...(this.model ? { model: this.model } : {}),
       ...(this.vrpVersion ? { vrpVersion: this.vrpVersion } : {}),
       view: this.view,

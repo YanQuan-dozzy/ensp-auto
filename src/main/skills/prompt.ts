@@ -9,6 +9,7 @@
 import path from 'node:path'
 
 export interface SkillContent {
+  id?: string
   name: string
   description: string
   content: string
@@ -26,7 +27,10 @@ export const SKILL_PROMPT_MAX_CHARS = 60_000
  * `d:\lab` 是同一个目录；不归一化就会出现「明明绑定了却不注入」这种无从排查的现象。
  */
 export function normalizeDir(p: string): string {
-  return (p ?? '').trim().replace(/[\\/]+/g, '/').replace(/\/+$/, '').toLowerCase()
+  const raw = (p ?? '').trim()
+  if (!raw) return ''
+  const normalized = path.win32.normalize(raw).replace(/\\/g, '/').toLowerCase()
+  return normalized === '/' ? normalized : normalized.replace(/\/+$/, '')
 }
 
 /**
@@ -43,7 +47,7 @@ export function scopeMatches(
   const scopes = (scope ?? []).map(normalizeDir).filter(Boolean)
   if (scopes.length === 0) return true
   const dirs = contextDirs.map(normalizeDir).filter(Boolean)
-  return scopes.some((s) => dirs.some((d) => d === s || d.startsWith(`${s}/`)))
+  return scopes.some((s) => dirs.some((d) => d === s || d.startsWith(s === '/' ? '/' : `${s}/`)))
 }
 
 /** 按当前上下文过滤已启用技能：全局技能恒在，绑定技能仅命中时在 */
@@ -134,13 +138,14 @@ export function buildSkillIndex(skills: readonly SkillContent[]): string {
   if (enabled.length === 0) return ''
   const lines = enabled.map((s) => {
     const desc = (s.description || '').replace(/\s+/g, ' ').trim()
-    return `- ${s.name.trim()}${desc ? `：${desc}` : '（无描述）'}`
+    const name = s.name.replace(/\s+/g, ' ').trim()
+    return `- ${name}${s.id ? `（id:${s.id}）` : ''}${desc ? `：${desc}` : '（无描述）'}`
   })
   return (
     '\n\n# 已启用技能（目录）\n\n' +
     '以下技能是用户当前启用的操作手册。为节省上下文，这里只列出名称与描述；' +
     '**当任务属于某项技能描述的范围、或用户点名要用某个技能时，必须先调用 load_skill 工具' +
-    '（name 传技能名）读取完整正文，再严格按正文执行**，不要凭描述猜测正文内容。\n\n' +
+    '（name 传技能名，重名时传目录中的 id:标识）读取正文**，不要凭描述猜测正文内容。\n\n' +
     lines.join('\n')
   )
 }

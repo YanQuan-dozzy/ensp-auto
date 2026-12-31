@@ -3,6 +3,7 @@ import type { QuestionAnswers } from '@shared/interaction'
 import type { ToolContext, ToolSpec } from '../tools/registry'
 import type { TodoStore } from '../core/todo/store'
 import type { SkillContent } from '../skills/prompt'
+import { CARD_META_MAX_CHARS } from '../core/session-tree/card-data'
 
 /**
  * AgentRuntime 抽象。
@@ -33,7 +34,7 @@ export interface AgentDeps {
   /** v2.7：任务清单存储（`todo_write` 的出口；缺省时该工具返回 UNSUPPORTED） */
   todos?: TodoStore
   /**
-   * v2.8：会话树（标题生成 + 断点续跑标记的出口）。
+   * v2.8：会话树（标题生成的出口）。
    *
    * 为什么必须给运行时：标题要在「本轮任务成功收尾之后」才生成，而那时
    * `drive()` 恰好知道本轮的 rootId 与是否首轮；宿主（services.startAgent）
@@ -109,7 +110,6 @@ export interface SessionTreeLike {
   titleEditable(rootId: string): boolean
   /** v2.15：标题未被用户钉住、且 AI 尚未成功起过名（是否还欠一个 AI 标题） */
   needsAutoTitle(rootId: string): boolean
-  markSettled(rootId: string, doneNodeId: string): void
 }
 
 export interface AgentRuntime {
@@ -239,7 +239,7 @@ export function smallToolData(
 }
 
 /** H（v2.14）：可回放卡片数据的体积上限（字符）。比 `smallToolData` 更紧 —— 它要落盘 */
-export const CARD_META_MAX_CHARS = 4000
+export { CARD_META_MAX_CHARS }
 
 /**
  * H（v2.14）：求一次工具调用的**可回放卡片数据**（`ToolSpec.presentationMeta` 的出口）。

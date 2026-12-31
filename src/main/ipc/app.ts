@@ -143,8 +143,13 @@ export function registerAppIpc(services: Services, getWindow: () => BrowserWindo
         throw new Error('目标路径无效：请选择一个具体目录')
       }
       // T4.4：把迁移进度桥到渲染层，让「换目录」期间界面有真实进度而不是假死
+      let last = 0
       return services.changeUserDataDir(targetDir, args?.migrateData === true, (p) => {
-        getWindow()?.webContents.send(EVENT.storageMigrateProgress, p)
+        const now = Date.now()
+        if (p.done !== p.total && now - last < 50) return
+        last = now
+        const win = getWindow()
+        if (win && !win.isDestroyed()) win.webContents.send(EVENT.storageMigrateProgress, p)
       })
     }
   )

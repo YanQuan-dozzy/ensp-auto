@@ -95,17 +95,19 @@ export function ProfileSettings(): ReactNode {
   )
 
   /** 写 agent 分区：读 getState 拿最新值，避免连击快速写入时基于过期快照互相覆盖 */
-  const writeAgent = (patch: Partial<AgentSettings>): Promise<void> =>
+  const writeAgent = (patch: Partial<AgentSettings>) =>
     updateSettings({ agent: { ...useApp.getState().settings.agent, ...patch } })
 
   /** 保存弹窗：新增 = 追加并切为活跃档；编辑 = 覆盖。密钥留空表示不改这一档的密钥 */
   const saveProfile = async (next: ModelProfile, key: string): Promise<void> => {
-    const exists = useApp.getState().settings.agent.profiles.some((p) => p.id === next.id)
-    const list = exists ? profiles.map((p) => (p.id === next.id ? next : p)) : [...profiles, next]
-    await writeAgent({
+    const latest = useApp.getState().settings.agent.profiles
+    const exists = latest.some((p) => p.id === next.id)
+    const list = exists ? latest.map((p) => (p.id === next.id ? next : p)) : [...latest, next]
+    const result = await writeAgent({
       profiles: list,
       ...(exists ? {} : { activeProfileId: next.id })
     })
+    if (!result.ok) throw new Error(result.error)
     if (key) await setProfileKey(next.id, key)
     // 写盘成功后才关弹窗：失败时留在原地，用户不必重填一遍
     setEditor(null)
@@ -116,7 +118,7 @@ export function ProfileSettings(): ReactNode {
     if (profiles.length <= 1) return
     if (!window.confirm(`删除模型「${p.label}」？该档已保存的 API Key 会一并删除。`)) return
     const list = profiles.filter((x) => x.id !== p.id)
-    if (configuredProfileIds.includes(p.id)) await setProfileKey(p.id, '')
+    // 主进程在档案落盘后统一清理密钥，保存失败时原档案仍可用。
     await writeAgent({
       profiles: list,
       activeProfileId: agent.activeProfileId === p.id ? list[0]!.id : agent.activeProfileId,

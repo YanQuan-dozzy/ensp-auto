@@ -26,32 +26,52 @@ export function deviceActions(
   | 'bumpTerminalQueue'
   | 'setConnectedIds'
 > {
+  let refreshSeq = 0
+  // 连接成功仍要刷新设备，但只有用户最后选择的连接可以切换终端。
+  let focusSeq = 0
   return {
     async refreshDevices() {
-      const devices = await window.api.device.list()
-      set({
-        devices: sortDevices(devices),
-        connectedIds: devices.filter((d) => d.connected).map((d) => d.id)
-      })
+      const seq = ++refreshSeq
+      const before = get().devices
+      try {
+        let devices = await window.api.device.list()
+        if (seq !== refreshSeq) return
+        // 拉取期间到达的连接、断开或型号探测事件优先，其余设备仍取完整列表。
+        const current = get().devices
+        if (current !== before) {
+          const old = new Map(before.map((d) => [d.id, d]))
+          const merged = new Map(devices.map((d) => [d.id, d]))
+          for (const d of current) if (d !== old.get(d.id)) merged.set(d.id, d)
+          devices = [...merged.values()]
+        }
+        const sorted = sortDevices(devices)
+        set({ devices: sorted, connectedIds: sorted.filter((d) => d.connected).map((d) => d.id) })
+      } catch (e) {
+        if (seq === refreshSeq) {
+          set({ scanError: `刷新设备列表失败：${e instanceof Error ? e.message : String(e)}` })
+        }
+      }
     },
 
     async scan() {
+      if (get().scanning) return
       const { settings } = get()
       set({ scanning: true, scanError: null, scanProgress: { scanned: 0, total: 0, found: 0, done: false } })
       try {
         await window.api.device.scan(settings.scanStart, settings.scanEnd)
         await get().refreshDevices()
       } catch (e) {
-        set({ scanError: e instanceof Error ? e.message : String(e) })
+        set({ scanError: e instanceof Error ? e.message : String(e), scanProgress: null })
       } finally {
         set({ scanning: false })
       }
     },
 
     async connect(port) {
+      const focus = ++focusSeq
       try {
         const d = await window.api.device.connect(port)
-        set({ activeDeviceId: d.id, activeTab: 'terminal' })
+        if (focus === focusSeq) set({ activeDeviceId: d.id, activeTab: 'terminal' })
         await get().refreshDevices()
       } catch (e) {
         set({ scanError: e instanceof Error ? e.message : String(e) })
@@ -68,8 +88,9 @@ export function deviceActions(
 
     /** v2.0：SSH 连接（已存凭据或直接填主机与认证）；成功后聚焦到终端。错误上抛由调用方展示 */
     async connectSsh(input: SshConnectInput) {
+      const focus = ++focusSeq
       const d = await window.api.device.ssh.connect(input)
-      set({ activeDeviceId: d.id, activeTab: 'terminal' })
+      if (focus === focusSeq) set({ activeDeviceId: d.id, activeTab: 'terminal' })
       await get().refreshDevices()
     },
 
@@ -77,21 +98,22 @@ export function deviceActions(
       // SSH 设备不能按端口批量连（凭据在用户保存的连接里），只批量 telnet
       const targets = get().devices.filter((d) => !d.connected && d.transport !== 'ssh')
       if (targets.length === 0 || get().connectAllProgress) return
+      const focus = focusSeq
       const total = targets.length
-      const queue = [...targets]
+      let cursor = 0
       set({ connectAllProgress: { total, done: 0, ok: 0 } })
       let done = 0
       let ok = 0
       const failures: string[] = []
       const worker = async (): Promise<void> => {
         for (;;) {
-          const d = queue.shift()
+          const d = targets[cursor++]
           if (!d) return
           try {
             await window.api.device.connect(d.port, d.name)
             ok++
             // 有连接成功且当前没有激活设备时，自动聚焦到第一个成功的设备
-            if (get().activeDeviceId === null) set({ activeDeviceId: d.id })
+            if (focus === focusSeq && get().activeDeviceId === null) set({ activeDeviceId: d.id })
           } catch (e) {
             failures.push(`:${d.port}（${e instanceof Error ? e.message : String(e)}）`)
           }
@@ -100,9 +122,12 @@ export function deviceActions(
         }
       }
       // 小并发池，避免几十台设备同时握手；同一端口不会并发（targets 已按设备去重）
-      await Promise.all(Array.from({ length: Math.min(4, total) }, worker))
-      await get().refreshDevices()
-      set({ connectAllProgress: null })
+      try {
+        await Promise.all(Array.from({ length: Math.min(4, total) }, worker))
+        await get().refreshDevices()
+      } finally {
+        set({ connectAllProgress: null })
+      }
       if (failures.length > 0) {
         set({ scanError: `一键连接完成：成功 ${ok}/${total}，失败 ${failures.length}${failures[0]}` })
       }
@@ -132,10 +157,12 @@ export function deviceActions(
     },
 
     setActiveDevice(deviceId: DeviceId | null) {
+      ++focusSeq
       set({ activeDeviceId: deviceId })
     },
 
     setTab(tab) {
+      ++focusSeq
       set({ activeTab: tab })
     },
 

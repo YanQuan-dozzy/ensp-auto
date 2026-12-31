@@ -236,6 +236,21 @@ function commandGateSkipped(result: ToolRunResult): boolean {
   )
 }
 
+/** 即使模型适配器没有响应 signal，也能停止等待。仅用于模型请求，设备操作须等实际收尾。 */
+async function waitForModel<T>(signal: AbortSignal, request: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  let stop!: () => void
+  const cancelled = new Promise<never>((_, reject) => {
+    stop = () => reject(signal.reason)
+    signal.addEventListener('abort', stop, { once: true })
+  })
+  try {
+    return await Promise.race([cancelled, request()])
+  } finally {
+    signal.removeEventListener('abort', stop)
+  }
+}
+
 export class ReactRuntime implements AgentRuntime {
   private readonly gates = new Map<string, (d: GateDecision) => void>()
   /**
@@ -256,14 +271,6 @@ export class ReactRuntime implements AgentRuntime {
    * 比让它跑下去更糟；真溢出时下面的溢出分支会接手。
    */
   private warnedUncompressible = false
-  /**
-   * v2.8：本轮的会话根 ID（`finish` 里标记「已收尾」用）。
-   *
-   * 存在实例字段而不是层层传参：`finish` 被十几个分支调用（中止、溢出失败、
-   * 最大轮次、正常完成…），每个都加一个 rootId 参数既丑又容易漏 ——
-   * 漏掉的那个分支就会让会话永远显示「可续跑」。
-   */
-  private runRootId: string | null = null
 
   constructor(
     private readonly deps: AgentDeps,
@@ -311,7 +318,6 @@ export class ReactRuntime implements AgentRuntime {
     // v2.8：收尾钩子与轮次标记同样要清 —— 同一个实例被复用时，
     // 上一轮残留的 onFinish 会让新任务结束后去给旧会话生成标题。
     this.onFinish = null
-    this.runRootId = null
     // 两条路径都必须 close()：
     // - 正常结束：drive 里最后一件事是 push({type:'done'})，但**没有任何地方关流**，
     //   而宿主（services.startAgent）是 `for await` 到迭代器自然结束、不 break 的写法，
@@ -321,6 +327,11 @@ export class ReactRuntime implements AgentRuntime {
     void this.drive(input, stream).then(
       () => stream.close(),
       (e: unknown) => {
+        if (input.signal.aborted) {
+          this.finish(stream, 'aborted')
+          stream.close()
+          return
+        }
         stream.push({
           type: 'error',
           message: e instanceof Error ? e.message : String(e),
@@ -336,8 +347,7 @@ export class ReactRuntime implements AgentRuntime {
   /**
    * v2.8：本轮的「收尾钩子」——由 `drive()` 装配，`finish()` 调用。
    *
-   * 为什么做成一个闭包而不是往 `finish` 里塞参数：收尾要做两件依赖 handle/model
-   * 的事（生成标题、标记已收尾），而 `finish` 有十几个调用点。
+   * 为什么做成一个闭包而不是往 `finish` 里塞参数：生成标题依赖 handle/model，而 `finish` 有十几个调用点。
    * 闭包在 drive 里一次性闭住 handle/model/input/out，finish 只管调用。
    * 缺省为 undefined（Mock 运行时不会走到这里）。
    */
@@ -345,21 +355,14 @@ export class ReactRuntime implements AgentRuntime {
 
   /** v2.2：统一收尾 —— done 事件带上本轮任务耗时 */
   private finish(out: EventStream<AgentEvent>, reason: 'completed' | 'aborted' | 'failed'): void {
-    // v2.8：标记会话已收尾（所有分支都经这里，所以不会漏）
-    if (this.runRootId && this.deps.sessionTree) {
-      try {
-        this.deps.sessionTree.markSettled(this.runRootId, '')
-      } catch {
-        /* 索引写失败不影响任务收尾 */
-      }
-    }
+    // 会话落盘与收尾由宿主统一处理，等最终正文写入后再标记已完成。
     // v2.8：标题生成是**异步**的，但绝不能拖住 done 事件与流关闭 ——
     // done 必须立刻发（用户等着看「任务完成」），标题在后台补，补上后
     // 用 title_updated 事件单独告知界面。这里 fire-and-forget。
     const hook = this.onFinish
     if (hook) {
       this.onFinish = null
-      void hook(reason)
+      void hook(reason).catch((e) => console.warn('[agent] 生成标题失败', e))
     }
     out.push({ type: 'done', reason, ms: Date.now() - this.taskStartedAt })
   }
@@ -372,7 +375,7 @@ export class ReactRuntime implements AgentRuntime {
     const capability = capabilityOf(profile)
 
     // 每个任务新建 LLM 装配（Key 或 provider 变更即时生效；provider 工厂是同步注册）
-    const handle = await (this.options.buildLlm ?? buildLLM)({
+    const llmSettings: LLMSettings = {
       provider: profile.provider,
       baseUrl: profile.baseUrl,
       model: profile.model,
@@ -385,11 +388,12 @@ export class ReactRuntime implements AgentRuntime {
       // 思考能力逐模型不同：能不能关、支持哪几档都由能力表决定
       thinking: capability.thinking,
       thinkingEfforts: availableEfforts(capability)
-    })
+    }
+    const handle = await waitForModel(input.signal, () => (this.options.buildLlm ?? buildLLM)(llmSettings))
     const model = handle.models.getModel(handle.provider, handle.modelId)
     if (!model) throw new Error(`模型不存在：${handle.modelId}`)
     // v2.32：标题/摘要走辅助档案（若配置且可用），否则回退主档案
-    const auxTarget: AuxTarget = await this.resolveAuxTarget(handle, model)
+    const auxTarget = await waitForModel(input.signal, () => this.resolveAuxTarget(handle, model))
 
     const toolMap = new Map<string, ToolSpec>(this.deps.tools.map((t) => [t.name, t]))
     // v2.31：渐进式工具披露。工具表超过阈值时只把核心工具直接下发给模型，其余经
@@ -437,7 +441,6 @@ export class ReactRuntime implements AgentRuntime {
     let planMode = input.planMode === true
 
     // —— v2.8：会话标题（懒生成）——
-    this.runRootId = input.rootId ?? null
     // 收尾钩子：只在「任务成功收尾」后尝试起标题（失败/中止不起 —— 一次失败
     // 排查不该成为会话的长期名字）。是否真的发请求由 generateTitle 里的
     // `needsAutoTitle` 决定（标题未被用户钉住、且 AI 还没成功起过名）。
@@ -614,6 +617,7 @@ export class ReactRuntime implements AgentRuntime {
         lastSummaryError = e instanceof Error ? e.message : String(e)
         text = ''
       }
+      input.signal.throwIfAborted()
       if (!text.trim()) return false
 
       const beforeChars = estimateChars(messages)
@@ -748,7 +752,7 @@ export class ReactRuntime implements AgentRuntime {
       }
 
       // —— 一个 round 内的尝试循环：失败分类 → 压缩 / 退避重试 / 如实失败 ——
-      // 每次尝试都用全新的累加器：失败尝试的半截输出不该进入 transcript（只留在界面里）。
+      // 每次尝试独立累积。重试前同步撤回失败尝试已推送的正文。
       let acc = newTurn()
       let roundDone = false
       let failed: Classifiable | null = null
@@ -757,6 +761,7 @@ export class ReactRuntime implements AgentRuntime {
       let overflowRetried = false
 
       for (;;) {
+        input.signal.throwIfAborted()
         acc = newTurn()
         roundDone = false
         failed = null
@@ -789,33 +794,48 @@ export class ReactRuntime implements AgentRuntime {
         //   （reasoning_effort / enable_thinking / thinking / output_config.effort …）。
         //   强制思考的模型（always）不会拿到 off —— 归一化阶段已把 off 收敛成 on。
         const useSimple = profile.thinking !== 'auto' && capability.thinking !== 'none'
-        const evStream = useSimple
-          ? handle.models.streamSimple(model, context, {
-              ...baseOptions,
-              ...(profile.thinking === 'on' ? { reasoning: profile.reasoningEffort } : {})
-            })
-          : handle.models.stream(model, context, baseOptions)
-
+        const deferredThinking: AgentEvent[] = []
         try {
-          for await (const ev of evStream) {
-            for (const e of consumeEvent(acc, ev)) out.push(e)
-            if (ev.type === 'done') {
-              roundDone = true
-            } else if (ev.type === 'error') {
-              // 错误事件里带的是完整的 AssistantMessage，pi 的两套判定器都吃这个形状
-              failed = ev.error
+          const outcome = await waitForModel(input.signal, async () => {
+            const evStream = useSimple
+              ? handle.models.streamSimple(model, context, {
+                  ...baseOptions,
+                  ...(profile.thinking === 'on' ? { reasoning: profile.reasoningEffort } : {})
+                })
+              : handle.models.stream(model, context, baseOptions)
+            for await (const ev of evStream) {
+              input.signal.throwIfAborted()
+              if (ev.type === 'error') return { failed: ev.error }
+              if (ev.type === 'done') {
+                const message = await evStream.result()
+                if (message.stopReason === 'error' || message.stopReason === 'aborted') {
+                  return { failed: message }
+                }
+                return { message }
+              }
+              for (const event of consumeEvent(acc, ev)) {
+                // 思考行会触发正文落盘。交错输出时先保留，确保失败的正文仍能完整撤回。
+                if (event.type === 'thinking' && acc.text) deferredThinking.push(event)
+                else out.push(event)
+              }
             }
-          }
+            return { failed: synthError('模型响应流提前结束，未收到完成事件') }
+          })
+          failed = outcome.failed ?? null
+          finalMessage = outcome.message ?? null
+          roundDone = !!finalMessage
         } catch (e) {
           // 请求层抛异常（网络中断/认证缺失等）：造一个最小错误对象，让分类器统一处理，
           // 不在这里另开一套「网络失败要不要重试」的判断（那就是两份会漂移的知识）
           failed = synthError(e instanceof Error ? e.message : String(e))
         }
 
-        if (failed === null && roundDone) {
-          // 只有成功的那一次才去取最终消息：失败尝试的 result() 拿到的是一条错误消息，
-          // 推进 transcript 会污染后续每一轮
-          finalMessage = await evStream.result()
+        if (input.signal.aborted || failed?.stopReason === 'aborted') {
+          this.finish(out, 'aborted')
+          return
+        }
+        if (finalMessage) {
+          for (const event of deferredThinking) out.push(event)
           // v2.6：拿真实 usage 校准，并把这一轮的真实占用告诉界面。
           // promptTokensOf 必须补上 cacheRead/cacheWrite（pi 的 input 已扣掉缓存命中部分），
           // 否则长会话里命中缓存时会被严重低估，压缩永远不触发。
@@ -848,10 +868,7 @@ export class ReactRuntime implements AgentRuntime {
           break
         }
 
-        if (input.signal.aborted || failed?.stopReason === 'aborted') {
-          this.finish(out, 'aborted')
-          return
-        }
+        if (acc.text) out.push({ type: 'discard_partial', chars: acc.text.length })
 
         // 1) 上下文溢出：先压缩再重试。**不消耗重试预算** —— 这不是 provider 的临时故障，
         //    是本地把上下文撑爆了，退避等待只会白等。
@@ -1048,6 +1065,13 @@ export class ReactRuntime implements AgentRuntime {
           },
           input.signal
         )
+        if (input.signal.aborted) {
+          for (const { call } of batch.items) {
+            if (executed.has(call.id)) continue
+            const message = '任务已停止，工具未执行'
+            this.emitToolEnd(out, call.id, failResult('ABORTED', message, 0), message, 0, 'ABORTED')
+          }
+        }
       }
 
       if (input.signal.aborted) {
@@ -1440,6 +1464,7 @@ export class ReactRuntime implements AgentRuntime {
     try {
       for await (const ev of child.run({ sessionId: 'subagent', text: req.task, signal: ctl.signal })) {
         if (ev.type === 'text') text += ev.delta
+        else if (ev.type === 'discard_partial') text = text.slice(0, -ev.chars)
         else if (ev.type === 'tool_start') toolCalls += 1
         else if (ev.type === 'usage') rounds += 1
         else if (ev.type === 'done') doneReason = ev.reason
@@ -1545,21 +1570,25 @@ export class ReactRuntime implements AgentRuntime {
     req: { systemPrompt: string; userMessage: string; maxTokens: number },
     signal: AbortSignal
   ): Promise<string> {
-    const stream = target.handle.models.stream(
-      target.model,
-      {
-        systemPrompt: req.systemPrompt,
-        messages: [{ role: 'user', content: req.userMessage, timestamp: Date.now() }],
-        // 不带工具：辅助请求必须是一次纯文本往返，不能又触发工具调用
-        tools: []
-      },
-      { apiKey: target.apiKey, maxTokens: req.maxTokens, signal }
-    )
-    let text = ''
-    for await (const ev of stream) {
-      if (ev.type === 'text_delta') text += ev.delta
-    }
-    return text
+    return waitForModel(signal, async () => {
+      const stream = target.handle.models.stream(
+        target.model,
+        {
+          systemPrompt: req.systemPrompt,
+          messages: [{ role: 'user', content: req.userMessage, timestamp: Date.now() }],
+          tools: []
+        },
+        { apiKey: target.apiKey, maxTokens: req.maxTokens, signal }
+      )
+      let text = ''
+      for await (const ev of stream) {
+        signal.throwIfAborted()
+        if (ev.type === 'error') throw new Error(ev.error.errorMessage || '辅助模型请求失败')
+        if (ev.type === 'text_delta') text += ev.delta
+        if (ev.type === 'done') return text
+      }
+      throw new Error('辅助模型响应流提前结束')
+    })
   }
 
   /**
@@ -1882,6 +1911,9 @@ export class ReactRuntime implements AgentRuntime {
     ctx: ToolContext,
     startedAt: number
   ): Promise<{ result: ToolRunResult; thrown?: string }> {
+    if (ctx.signal?.aborted) {
+      return { result: failResult('ABORTED', '任务已停止，工具未执行', Date.now() - startedAt) }
+    }
     try {
       return { result: await spec.handler(args as never, ctx) }
     } catch (e) {

@@ -4,7 +4,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
-import { McpClientManager } from '../.build/harness.mjs'
+import { McpClientManager, externalToolSpecs } from '../.build/harness.mjs'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js'
 
 /**
  * MCP 客户端的进程生命周期（B3：N14 / N49 / N50）。
@@ -55,6 +58,97 @@ const stdioCfg = (id, script, extra = {}) => ({
   enabled: true,
   trusted: false,
   ...extra
+})
+
+const tool = (name) => ({ name, inputSchema: { type: 'object', properties: {} } })
+
+async function localServer(t, list, options = {}) {
+  const manager = new McpClientManager(options)
+  const [client, remote] = InMemoryTransport.createLinkedPair()
+  const server = new Server({ name: 'fixture', version: '1' }, { capabilities: { tools: {} } })
+  server.setRequestHandler(ListToolsRequestSchema, (req) => list(req.params?.cursor))
+  server.setRequestHandler(CallToolRequestSchema, async (req) =>
+    req.params.name === 'structured'
+      ? { content: [], structuredContent: { count: 3 } }
+      : { content: [{ type: 'text', text: req.params.name }] }
+  )
+  await server.connect(remote)
+  manager.buildTransport = () => client
+  t.after(async () => { await manager.closeAll(); await server.close() })
+  return manager
+}
+
+test('MCP 工具分页保留原始游标、空页和前页的输出校验', async (t) => {
+  const cursors = []
+  const mgr = await localServer(t, async (cursor) => {
+    cursors.push(cursor)
+    if (cursor === undefined) {
+      return { tools: [{ ...tool('first'), outputSchema: { type: 'object' } }], nextCursor: 'a/b+== ' }
+    }
+    if (cursor === 'a/b+== ') return { tools: [], nextCursor: 'last' }
+    return { tools: [tool('second')] }
+  })
+  const [status] = await mgr.sync([stdioCfg('page', '')])
+  assert.deepEqual(cursors, [undefined, 'a/b+== ', 'last'])
+  assert.equal(status.toolCount, 2)
+  assert.equal((await mgr.callTool('mcp__page__second', {})).text, 'second')
+  assert.match((await mgr.callTool('mcp__page__first', {})).error, /structured content/i)
+})
+
+test('MCP 只有结构化结果时将内容传回代理', async (t) => {
+  const mgr = await localServer(t, async () => ({ tools: [tool('structured')] }))
+  await mgr.sync([stdioCfg('json', '')])
+  const result = await mgr.callTool('mcp__json__structured', {})
+  assert.equal(result.ok, true)
+  assert.deepEqual(JSON.parse(result.text), { count: 3 })
+})
+
+test('MCP 遇到重复游标或翻页超限时拒绝发布残缺清单', async (t) => {
+  for (const loop of [true, false]) {
+    let count = 0
+    const mgr = await localServer(t, async () => {
+      count++
+      return { tools: [tool('item' + count)], nextCursor: loop ? 'same' : String(count) }
+    })
+    const [st] = await mgr.sync([stdioCfg('cycle', '')])
+    assert.equal(st.connected, false)
+    assert.match(st.error, /游标|页数/)
+    assert.equal(count, loop ? 2 : 64)
+    assert.deepEqual(mgr.externalTools(), [])
+  }
+})
+
+test('MCP 关闭时中断清单请求、取消排队同步，之后仍能重新同步', async (t) => {
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  const changes = []
+  const mgr = await localServer(t, () => {
+    started.resolve()
+    return finish.promise
+  }, { onChange: (s) => changes.push(s) })
+  const running = mgr.sync([stdioCfg('running', '')])
+  await started.promise
+  const queued = mgr.sync([stdioCfg('queued', '', { enabled: false })])
+  const closing = mgr.closeAll()
+  finish.resolve({ tools: [tool('after_close')] })
+  await Promise.all([running, queued, closing])
+  assert.deepEqual(mgr.list(), [])
+  assert.deepEqual(mgr.externalTools(), [])
+  assert.deepEqual(changes, [])
+  const [next] = await mgr.sync([stdioCfg('fresh', '', { enabled: false })])
+  assert.equal(next.id, 'fresh')
+})
+
+test('MCP 撤销信任后，旧工具描述不能继续按照原审批级别执行', async (t) => {
+  const mgr = await localServer(t, async () => ({ tools: [tool('echo')] }))
+  const cfg = stdioCfg('srv', '', { trusted: true })
+  await mgr.sync([cfg])
+  const [old] = externalToolSpecs(mgr)
+  await mgr.sync([{ ...cfg, trusted: false, name: 'srv' }])
+  assert.equal((await old.handler({})).ok, false)
+  const [current] = externalToolSpecs(mgr)
+  assert.equal(current.risk, 'danger')
+  assert.equal((await current.handler({})).ok, true)
 })
 
 test('N50 MCP：stdio 命令含 shell 分隔符 → 直接拒绝，不启动进程', async () => {

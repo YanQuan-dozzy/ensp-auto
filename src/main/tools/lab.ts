@@ -1,4 +1,5 @@
-import fs from 'node:fs'
+import { reportPath } from '../core/fs/report-path'
+import { atomicWriteFileSync } from '../core/fs/atomic'
 import path from 'node:path'
 import { buildLabGuide } from '../core/lab/guide'
 import { fail, ok, Type, type ToolSpec } from './registry'
@@ -101,9 +102,8 @@ export const exportLabGuide: ToolSpec<{
     // T5.3：与 sessions/safeFileName 同口径
     const safe = safeFileName(args.title, { fallback: 'lab-guide', maxLen: 40 })
     const dir = path.join(ctx.exportsDir, 'lab-guides')
-    fs.mkdirSync(dir, { recursive: true })
-    const file = path.join(dir, `${safe}-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.md`)
-    fs.writeFileSync(file, body, 'utf8')
+    const file = reportPath(dir, safe, 'md')
+    atomicWriteFileSync(file, body)
     return ok({ path: file, deviceCount: devices.length, linkCount: links.length } as never, {
       ms: Date.now() - t0
     })

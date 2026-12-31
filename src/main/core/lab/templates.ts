@@ -51,6 +51,8 @@ export interface LabTemplate {
   devices: LabTemplateCommands[]
   /** 收尾连通性验证：源角色 ping 目标 IP */
   checks?: PcPair[]
+  /** 聚合链路必须等两端均配置后再检查运行状态及计划中的每一个成员。 */
+  trunkChecks?: Array<{ from: string; trunkId: number; members: string[] }>
 }
 
 /** 把模板 + 角色映射展开成可执行的步骤（纯函数，供单测与 run_lab_template 复用） */
@@ -60,11 +62,11 @@ export function buildTemplateTaskSteps(
 ): { steps: TaskStep[]; checks: PcPair[]; missingRoles: string[] } {
   const steps: TaskStep[] = []
   const checks: PcPair[] = []
-  const missingRoles: string[] = []
+  const missingRoles = new Set<string>()
 
   const resolve = (role: string): string => {
     const id = deviceIdByRole[role]
-    if (!id) missingRoles.push(role)
+    if (!id) missingRoles.add(role)
     return id
   }
 
@@ -73,9 +75,9 @@ export function buildTemplateTaskSteps(
     if (!id) continue
     steps.push({
       deviceId: id,
-      commands: d.commands,
+      commands: [...d.commands],
       description: d.description,
-      ...(d.expectation ? { expectation: d.expectation } : {})
+      ...(d.expectation ? { expectation: { ...d.expectation } } : {})
     })
   }
   for (const c of template.checks ?? []) {
@@ -83,14 +85,14 @@ export function buildTemplateTaskSteps(
     if (!from) continue
     checks.push({ from, target: c.target })
   }
-  return { steps, checks, missingRoles }
+  return { steps, checks, missingRoles: [...missingRoles] }
 }
 
 export const LAB_TEMPLATES: readonly LabTemplate[] = [
   {
     id: 'static-route-basic',
     name: '静态路由互通',
-    description: '两台路由器直连 + 各自回环口，互下静态路由实现回环互通（每台 1 条去程 + 1 条回程）。',
+    description: '两台路由器直连，各自配置回环口和一条指向对端回环的静态路由，再做双向连通性检查。',
     note: 'R1 与 R2 通过 GE0/0/0 直连（10.0.12.0/24），各自 LoopBack0 用 1.1.1.1/32 与 2.2.2.2/32 模拟内网段。每台只要配一条指向对端回环的静态路由，即可互通。',
     roles: [
       { role: 'r1', hint: '路由器（如 AR2220），GE0/0/0 连 r2' },
@@ -248,7 +250,11 @@ export const LAB_TEMPLATES: readonly LabTemplate[] = [
           'quit'
         ],
         description: '出口网关：内网口 IP + ACL 放行 + WAN 口 Easy IP',
-        expectation: { command: 'display nat outbound', expect: '2000', mode: 'contains' }
+        expectation: {
+          command: 'display nat outbound',
+          expect: String.raw`(?:^|\n)[ \t]*(?:GigabitEthernet|GE)[ \t]*0/0/1[ \t]+2000[ \t]+\S+[ \t]+easyip\b`,
+          mode: 'regex'
+        }
       }
     ]
   },
@@ -260,6 +266,10 @@ export const LAB_TEMPLATES: readonly LabTemplate[] = [
     roles: [
       { role: 'sw1', hint: '交换机（如 S5700），GE0/0/9、GE0/0/10 连 sw2' },
       { role: 'sw2', hint: '交换机，GE0/0/9、GE0/0/10 连 sw1' }
+    ],
+    trunkChecks: [
+      { from: 'sw1', trunkId: 1, members: ['GE0/0/9', 'GE0/0/10'] },
+      { from: 'sw2', trunkId: 1, members: ['GE0/0/9', 'GE0/0/10'] }
     ],
     devices: [
       {
@@ -301,5 +311,6 @@ export const LAB_TEMPLATES: readonly LabTemplate[] = [
 ]
 
 export function findLabTemplate(id: string): LabTemplate | null {
-  return LAB_TEMPLATES.find((t) => t.id === id) ?? null
+  const key = typeof id === 'string' ? id.trim().toLowerCase() : ''
+  return LAB_TEMPLATES.find((t) => t.id === key) ?? null
 }

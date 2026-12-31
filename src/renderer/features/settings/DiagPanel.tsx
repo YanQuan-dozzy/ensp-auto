@@ -97,7 +97,8 @@ export function DiagPanel(): ReactNode {
     try {
       const picked = await window.api.ensp.pickExe()
       if (!picked?.exePath) return
-      await updateSettings({ ensp: { ...useApp.getState().settings.ensp, exePath: picked.exePath } })
+      const saved = await updateSettings({ ensp: { ...useApp.getState().settings.ensp, exePath: picked.exePath } })
+      if (!saved.ok) throw new Error(saved.error)
       await run()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))

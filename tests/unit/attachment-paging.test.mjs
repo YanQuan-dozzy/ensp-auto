@@ -22,6 +22,43 @@ function tmpDir(tag) {
   return fs.mkdtempSync(path.join(os.tmpdir(), `ensp-att-${tag}-`))
 }
 
+test('中间有巨型行时每页仍会前进，且同一页可以跳到长行之后', (t) => {
+  const dir = tmpDir('giant')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'giant.txt')
+  const lines = ['标题', '中'.repeat(750000), '下一行', '尾行']
+  fs.writeFileSync(file, lines.join('\r\n'))
+  for (const take of [1, 2, 3]) {
+    const { encoding, ...result } = readLineWindow(file, 1, take)
+    assert.equal(encoding, 'utf8')
+    assert.deepEqual(result, windowLineArray(lines, 1, take))
+  }
+})
+
+test('跨索引块读取空行、CRLF 与多字节文本，截断时不留下半个 emoji', (t) => {
+  const dir = tmpDir('blocks')
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'mixed.txt')
+  const lines = ['a'.repeat(65534), '', '中😀文', ...Array(131073).fill(''), '结尾']
+  fs.writeFileSync(file, lines.join('\r\n'))
+  for (const offset of [0, 1, 2, 32768, 65534, 98304, lines.length - 3]) {
+    const opts = { maxLineChars: 2 }
+    const { encoding, ...result } = readLineWindow(file, offset, 5, opts)
+    assert.equal(encoding, 'utf8')
+    assert.deepEqual(result, windowLineArray(lines, offset, 5, opts))
+    assert.equal(result.text, Buffer.from(result.text).toString('utf8'))
+  }
+})
+
+test('文档读取末页只访问窗口内的行', () => {
+  const lines = Array(10000).fill('text')
+  Object.defineProperty(lines, 0, { get() { throw new Error('重复扫描文档开头') } })
+  const page = windowLineArray(lines, 9998, 10)
+  assert.equal(page.text, 'text\ntext')
+  assert.equal(page.totalLines, 10000)
+  assert.equal(page.atEnd, true)
+})
+
 test('T4.8 readLineWindow：行窗口正确，跨分片的长行不断裂', () => {
   const dir = tmpDir('window')
   const file = path.join(dir, 'a.txt')

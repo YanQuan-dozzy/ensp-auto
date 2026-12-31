@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Device } from '@shared/types'
-import { deriveTopology, type TopologyProbe } from '../core/topology/fromNeighbors'
+import type { TopologyProbe } from '../core/topology/fromNeighbors'
 import { readTopoFile, MAX_TOPO_FILE_BYTES } from '../core/topology/fromProjectFile'
 import { readPaperFile } from '../core/topology/fromPaper'
 import { findTopologyFiles, type FindTopologyResult } from '../core/topology/findFiles'
@@ -85,11 +85,14 @@ export const refreshTopology: ToolSpec<Record<string, never>> = {
   },
   handler: async (_args, ctx) => {
     const t0 = Date.now()
-    const t = await deriveTopology(probesFromSessions(ctx.sessions), {
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
-    ctx.topology.set(t)
-    return ok(t, { ms: Date.now() - t0 })
+    try {
+      const t = await ctx.topology.refresh(probesFromSessions(ctx.sessions), ctx.signal)
+      return ok(t, { ms: Date.now() - t0 })
+    } catch (error) {
+      return fail(ctx.signal?.aborted ? 'ABORTED' : 'FAILED',
+        ctx.signal?.aborted ? '拓扑刷新已停止' : error instanceof Error ? error.message : String(error),
+        { ms: Date.now() - t0 })
+    }
   }
 }
 

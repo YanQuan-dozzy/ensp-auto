@@ -16,9 +16,7 @@ export interface UseTopoEditingArgs {
   flowNodes: Node[]
   /** 画布中当前边视图（删除时需要 id → 端点对） */
   flowEdges: Edge[]
-  manualNodes: TopologyNode[]
-  manualLinks: TopologyLink[]
-  saveManual: (input: { nodes: TopologyNode[]; links: TopologyLink[] }) => Promise<void>
+  saveManual: (input: { nodes: TopologyNode[]; links: TopologyLink[] }) => Promise<boolean>
   removeTopology: (input: { nodeIds?: string[]; linkKeys?: string[] }) => Promise<void>
   /** 拖动结束回调：FlowInner 用它解冻拖动中冻结的几何派生量 */
   endDrag: () => void
@@ -76,7 +74,7 @@ function centerOf(
 export const __centerHelpers = { centerToTopLeft, centerOf }
 
 export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
-  const { topology, flowNodes, flowEdges, manualNodes, manualLinks, saveManual, removeTopology, endDrag, canvasRef } =
+  const { topology, flowNodes, flowEdges, saveManual, removeTopology, endDrag, canvasRef } =
     args
 
   const [selection, setSelection] = useState<{ nodes: Set<string>; edges: Set<string> }>({
@@ -91,12 +89,12 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
   /**
    * 事件回调读取的最新值（T4.5）。
    *
-   * commitRename 过去把 topology.nodes / flowNodes / manualNodes / manualLinks 全列进
+   * commitRename 过去把 topology.nodes / flowNodes 全列进
    * 依赖数组，于是「拖动一帧 → 节点换引用 → 回调换引用 → renderNodes 重建 → 所有节点
    * data 换引用」。改成经 ref 读最新值后，回调引用恒定，节点 data 才能被复用。
    */
-  const latestRef = useRef({ topologyNodes: topology.nodes, flowNodes, manualNodes, manualLinks, saveManual })
-  latestRef.current = { topologyNodes: topology.nodes, flowNodes, manualNodes, manualLinks, saveManual }
+  const latestRef = useRef({ topologyNodes: topology.nodes, flowNodes, saveManual })
+  latestRef.current = { topologyNodes: topology.nodes, flowNodes, saveManual }
 
   /** 切换锁定；上锁时顺手关掉右键菜单与重命名输入，避免残留可编辑入口 */
   const toggleLock = useCallback(() => {
@@ -118,7 +116,7 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
   const commitRename = useCallback((id: string, name: string) => {
     setEditingId(null)
     // 经 ref 读最新值：依赖数组清空后引用恒定，节点 data 才能被复用（T4.5）
-    const { topologyNodes, flowNodes: flow, manualNodes: mNodes, manualLinks: mLinks, saveManual: save } =
+    const { topologyNodes, flowNodes: flow, saveManual: save } =
       latestRef.current
     const trimmed = name.trim()
     const node = topologyNodes.find((n) => n.id === id)
@@ -133,8 +131,7 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
       ...(cur ? centerOf(id, cur, topologyNodes) : {}),
       source: 'manual'
     }
-    const others = mNodes.filter((n) => n.id !== id)
-    void save({ nodes: [...others, moved], links: mLinks })
+    void save({ nodes: [moved], links: [] })
   }, [])
 
   /** 取消重命名（引用恒定，供节点 data 复用） */
@@ -155,10 +152,9 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
         ...(cur ? centerOf(id, cur, topology.nodes, role) : {}),
         source: 'manual'
       }
-      const others = manualNodes.filter((n) => n.id !== id)
-      void saveManual({ nodes: [...others, moved], links: manualLinks })
+      void saveManual({ nodes: [moved], links: [] })
     },
-    [topology.nodes, flowNodes, manualNodes, manualLinks, saveManual]
+    [topology.nodes, flowNodes, saveManual]
   )
 
   const deleteNodes = useCallback(
@@ -210,7 +206,6 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
       // 拖动结束：解冻几何派生量（T4.5）
       endDrag()
       const d = node.data as TopoNodeData
-      const others = manualNodes.filter((n) => n.id !== node.id)
       const moved: TopologyNode = {
         id: node.id,
         name: d.label,
@@ -220,9 +215,9 @@ export function useTopoEditing(args: UseTopoEditingArgs): TopoEditingApi {
         ...centerOf(node.id, node.position, topology.nodes),
         source: 'manual'
       }
-      void saveManual({ nodes: [...others, moved], links: manualLinks })
+      void saveManual({ nodes: [moved], links: [] })
     },
-    [manualNodes, manualLinks, saveManual, endDrag, topology.nodes]
+    [saveManual, endDrag, topology.nodes]
   )
 
   /** 右键菜单定位：菜单弹在画布内（贴边时收回，不溢出） */

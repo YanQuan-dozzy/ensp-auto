@@ -1,7 +1,7 @@
 import { resolve } from 'node:path'
 import { defineConfig } from 'electron-vite'
 import react from '@vitejs/plugin-react'
-import { CONTENT_SECURITY_POLICY } from './src/shared/csp'
+import { META_CONTENT_SECURITY_POLICY } from './src/shared/csp'
 
 const shared = resolve(import.meta.dirname, 'src/shared')
 const renderer = resolve(import.meta.dirname, 'src/renderer')
@@ -21,7 +21,7 @@ const injectProdCsp = {
   transformIndexHtml(html: string): string {
     return html.replace(
       '<head>',
-      `<head>\n    <meta http-equiv="Content-Security-Policy" content="${CONTENT_SECURITY_POLICY}" />`
+      `<head>\n    <meta http-equiv="Content-Security-Policy" content="${META_CONTENT_SECURITY_POLICY}" />`
     )
   }
 }
@@ -65,6 +65,8 @@ export default defineConfig({
     },
     plugins: [react(), injectProdCsp],
     build: {
+      minify: 'esbuild',
+      cssMinify: true,
       rollupOptions: {
         input: { index: resolve(renderer, 'index.html') }
       }

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { topologyToXml, writeTopoFile, stableGuid, readTopoFile, decodeTopo } from '../.build/harness.mjs'
+import { topologyToXml, writeTopoFile, stableGuid, readTopoFile, decodeTopo, parseTopoXml } from '../.build/harness.mjs'
 
 /** 构造一份典型拓扑：路由 + 交换机 + PC，部分带坐标/端口，部分缺省 */
 function sampleTopology() {
@@ -61,6 +61,74 @@ test('round-trip：写出的 .topo 能被解析器原样读回', () => {
   } finally {
     fs.rmSync(file, { force: true })
   }
+})
+
+test('导入混合自闭合设备和普通设备，导出按原接口顺序保留非连续端口、串口和并联线', (t) => {
+  const xml = `<devices>
+    <dev name="PC1" model="PC" com_port="0"/>
+    <dev name="AR1" model="AR2220"><slot><interface interfacename="GE" count="3"/>
+      <interface type="Serial" slotIndex="2" cardIndex="0" interfaceIndex="1"/></slot></dev>
+    <dev name="SW1" model="S5700"><slot><interface interfacename="GE" count="24"/></slot></dev>
+    <dev name="PC2" model="PC" com_port="0"/>
+    </devices>
+    <line srcDeviceID="AR1" destDeviceID="SW1">
+      <interfacePair lineName="Copper" srcIndex="2" tarIndex="16"/>
+      <interfacePair lineName="Copper" srcIndex="0" tarIndex="0"/>
+    </line>
+    <line srcDeviceID="AR1" destDeviceID="PC2"><interfacePair lineName="Serial" srcIndex="3" tarIndex="0"/></line>`
+  const { topology } = parseTopoXml(xml)
+  assert.deepEqual(topology.nodes.map((n) => n.name), ['PC1', 'AR1', 'SW1', 'PC2'])
+  assert.equal(topology.nodes[0].interfaces, undefined)
+  assert.equal(topology.links[0].lineKey, 'GE0/0/2->GE0/0/17')
+  topology.links.unshift({ id: 'manual', from: 'AR1', to: 'SW1', source: 'manual' })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'topo-ports-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'roundtrip.topo')
+  const written = writeTopoFile(file, topology)
+  const roundTrip = readTopoFile(file).topology
+  assert.deepEqual(written.report.warnings, [])
+  assert.deepEqual(roundTrip.links.map((l) => l.lineKey),
+    ['GE0/0/1->GE0/0/2', 'GE0/0/2->GE0/0/17', 'GE0/0/0->GE0/0/1', 'Serial2/0/1->GE0/0/0'])
+  assert.deepEqual(roundTrip.nodes[1].interfaces, topology.nodes[1].interfaces)
+  assert.equal(roundTrip.links[3].lineType, 'Serial')
+})
+
+test('工程重名设备按独立标识保留，无法确定端点的连线不靠顺序猜测', () => {
+  const { topology, report } = parseTopoXml(`<devices>
+    <dev id="a" name="AR1"/><dev id="b" name="AR1"/><dev id="c" name="SW1"/>
+    </devices>
+    <line srcDeviceID="a" destDeviceID="c"/>
+    <line srcDeviceID="b" destDeviceID="c"/>
+    <line srcDeviceID="AR1" destDeviceID="c"/>`)
+  const ids = topology.nodes.map(n => n.id)
+  assert.equal(new Set(ids).size, 3)
+  assert.deepEqual(topology.links.map(l => [l.from, l.to]), [[ids[0], ids[2]], [ids[1], ids[2]]])
+  assert.ok(report.warnings.some(w => w.includes('重复')))
+})
+
+test('控制台端口不会沿用远端 SSH 服务端口，重复使用的接口会另行分配并告警', () => {
+  const topology = sampleTopology()
+  topology.nodes[0].deviceId = 'ssh:192.168.1.1:22'
+  topology.links[0].lineKey = 'GE0/0/2->GE0/0/12'
+  topology.links[2].lineKey = 'GE0/0/2->GE0/0/1'
+  const { xml, report } = topologyToXml(topology)
+  assert.equal(report.ports.AR1, 2000)
+  assert.ok(report.warnings.some((w) => w.includes('GE0/0/2')))
+  const { links } = parseTopoXml(xml).topology
+  assert.equal(links[0].lineKey, 'GE0/0/2->GE0/0/12')
+  assert.equal(links[2].lineKey, 'GE0/0/0->GE0/0/1')
+})
+
+test('导出遇到同名设备时不覆盖已有文件，异常接口数量在展开前被拒绝', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'topo-check-'))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const file = path.join(dir, 'previous.topo')
+  fs.writeFileSync(file, 'previous')
+  const topology = sampleTopology()
+  topology.nodes[1].name = 'ar1'
+  assert.throws(() => writeTopoFile(file, topology), /名称重复/)
+  assert.equal(fs.readFileSync(file, 'utf8'), 'previous')
+  assert.throws(() => parseTopoXml('<dev name="X"><interface interfacename="GE" count="1000000"/></dev>'), /接口数量/)
 })
 
 test('UTF-16LE 输出（默认）：带 BOM，decodeTopo 可识别', () => {

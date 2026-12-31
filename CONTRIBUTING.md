@@ -36,6 +36,7 @@ npm ci
 | --- | --- |
 | `python tools/check-doc-paths.py --verbose` | 校验 README 引用的源码路径。图片、标题锚点和下载链接需另行检查 |
 | `npm test` | 构建测试入口并运行单元测试，无需启动 eNSP 或 Electron |
+| `npm run test:smoke` | 生产构建后，在隔离的 Electron 隐藏窗口中使用离线数据验证首屏、流式对话、Markdown、终端和拓扑。无需启动 eNSP 或配置模型 |
 | `npm run verify` | 依次执行类型检查、文档路径检查和生产构建，不包含单元测试 |
 | `npm run dist` | 构建 Windows x64 安装版和便携版，输出到 `dist/`，不会发布到 GitHub |
 

@@ -221,6 +221,9 @@ test('ByteChannel 内存 mock：仅靠接口即可驱动完整状态机', async 
   const handshake = client.connectChannel(ch)
   // 喂 banner + 首个提示符
   ch.emit('Info: The max number of VTY users is 10.\r\n<Huawei>')
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.match(ch.written[0].toString(), /screen-length/)
+  ch.emit('screen-length 0 temporary\r\n<Huawei>')
   const info = await handshake
   assert.equal(info.prompt.raw, '<Huawei>')
   assert.equal(info.prompt.view, 'user')

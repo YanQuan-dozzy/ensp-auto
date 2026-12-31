@@ -137,7 +137,14 @@ function SectionHead({
 
 export function TracePanel(): ReactNode {
   const activeRootId = useApp((s) => s.activeRootId)
+  // 同一会话切标签时保留进度，跨会话时隔离在途的加载、对比和技能生成结果。
+  return <SessionTrace key={activeRootId} activeRootId={activeRootId} />
+}
+
+function SessionTrace({ activeRootId }: { activeRootId: string | null }): ReactNode {
   const sessions = useApp((s) => s.sessions)
+  const running = useApp((s) => s.agentRunning)
+  const visible = useApp((s) => s.activeTab === 'trace')
   const topoHighlightDeviceId = useApp((s) => s.topoHighlightDeviceId)
   const setTopoHighlight = useApp((s) => s.setTopoHighlight)
   const loadSkills = useApp((s) => s.loadSkills)
@@ -170,37 +177,35 @@ export function TracePanel(): ReactNode {
   })
   const [onlyFailed, setOnlyFailed] = useState(false)
   const timerRef = useRef<number | null>(null)
+  const requestSeq = useRef(0)
 
   const load = useCallback(async (): Promise<void> => {
     if (!activeRootId) {
       setNodes([])
       return
     }
+    const seq = ++requestSeq.current
     setLoading(true)
     setError(null)
     try {
-      setNodes(await window.api.session.get(activeRootId))
+      const nodes = await window.api.session.get(activeRootId)
+      if (seq === requestSeq.current) setNodes(nodes)
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
+      if (seq === requestSeq.current) setError(e instanceof Error ? e.message : String(e))
     } finally {
-      setLoading(false)
+      if (seq === requestSeq.current) setLoading(false)
     }
   }, [activeRootId])
 
-  // 切换会话必须整体复位：节点 id 体系换了，旧的游标 / 选中分支都失去意义
+  // 隐藏期间推迟读取。任务结束后只刷新一次，不在每个工具事件上重拉整棵树。
+  const needsLoad = useRef(true)
   useEffect(() => {
-    setStepIndex(0)
-    setPlaying(false)
-    setComparison(null)
-    setCompareError(null)
-    setExportNote(null)
-    setASel('')
-    setBSel('')
-    setDistillNote(null)
-    setClosed({ steps: false, bookmarks: false, compare: false })
-    setOnlyFailed(false)
-    void load()
-  }, [load])
+    if (visible && needsLoad.current) {
+      void load()
+      needsLoad.current = false
+    }
+    if (running) needsLoad.current = true
+  }, [load, visible, running])
 
   const sessionTitle = sessions.find((s) => s.id === activeRootId)?.title ?? '未命名会话'
 

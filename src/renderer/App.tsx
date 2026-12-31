@@ -54,6 +54,7 @@ import {
 } from '@/features/shortcuts/shortcutsData'
 import { escLayerOpen } from '@/features/shortcuts/escLayers'
 import {
+  Empty,
   IconLogo,
   IconSidebar,
   IconBot,
@@ -743,9 +744,18 @@ export function App(): ReactNode {
                 className="col"
                 style={{ flex: 1, minWidth: 0, minHeight: 0, display: activeTab === 'terminal' ? 'flex' : 'none' }}
               >
-                <Suspense fallback={<div className="empty">正在加载终端…</div>}>
-                  <TerminalPane />
-                </Suspense>
+                {activeDeviceId ? (
+                  <Suspense fallback={<div className="empty">正在加载终端…</div>}>
+                    <TerminalPane />
+                  </Suspense>
+                ) : (
+                  <Empty icon={<IconTerminal size={26} />}>
+                    <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>未连接设备终端</span>
+                    <span style={{ fontSize: 'var(--text-xs)', color: 'var(--text-muted)', maxWidth: 300 }}>
+                      在左侧设备列表中点击「连接」，或在右侧让 AI 代理自动扫描并连接设备，即可在此打开实时命令行。
+                    </span>
+                  </Empty>
+                )}
               </div>
             )}
           </div>

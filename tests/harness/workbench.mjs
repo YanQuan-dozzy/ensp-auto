@@ -1,0 +1,10 @@
+// 用真实的 IPC 处理器、任务循环与渲染层动作测试跨层行为。仅此入口替换桌面 API。
+export { Services } from '../../src/main/services'
+export { registerAgentIpc } from '../../src/main/ipc/agent'
+export { importTopoPath, sanitizeMcpServers } from '../../src/main/ipc/helpers'
+export { batchAgentEvents } from '../../src/main/services/agent-events'
+export { agentActions } from '../../src/renderer/stores/agentActions'
+export { dataActions } from '../../src/renderer/stores/dataActions'
+export { deviceActions } from '../../src/renderer/stores/deviceActions'
+export { handlers } from './electron-stub.mjs'
+export { INVOKE } from '../../src/shared/channels'

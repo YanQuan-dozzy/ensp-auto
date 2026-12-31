@@ -171,6 +171,15 @@ test('D3：设备回显被截断 → 快照标记不完整且回传 snapshotComp
     assert.equal(applied.ok, false)
     assert.equal(applied.error.code, 'SNAPSHOT_INCOMPLETE')
     assert.ok(!mock.receivedCommands.includes('system-view'))
+
+    // 不能以不完整的实时配置推导删除命令。自动快照同样需要完整性检查。
+    const baseline = snaps.save(id, 'sysname Big\r\n#\r\nreturn', '完整基线')
+    const restore = await restoreSnapshot.handler({ deviceId: id, snapshotId: baseline.id, reason: '复核' }, ctx2)
+    assert.equal(restore.error?.code, 'TRUNCATED')
+    const auto = await applyConfig.handler({ deviceId: id, commands: ['sysname X'], description: '自动快照' }, ctx2)
+    assert.equal(auto.error?.code, 'SNAPSHOT_INCOMPLETE')
+    assert.ok(!mock.receivedCommands.includes('system-view'))
+    assert.ok(!mock.receivedCommands.includes('sysname X'))
   } finally {
     session.close()
     await mock.close()
@@ -179,12 +188,13 @@ test('D3：设备回显被截断 → 快照标记不完整且回传 snapshotComp
 })
 
 test('D3：完整采集的快照正常回滚（不回归）', async () => {
+  let address = ' shutdown'
   const { deviceId, snapshots, ctx, teardown } = await setup({
     handlers: [
       {
         match: /^display current-configuration$/i,
         respond: () => ({
-          text: ['sysname Huawei', '#', 'interface GigabitEthernet0/0/0', ' shutdown', '#', 'return'].join(
+          text: ['sysname Huawei', '#', 'interface GigabitEthernet0/0/0', address, '#', 'return'].join(
             '\r\n'
           )
         })
@@ -197,7 +207,7 @@ test('D3：完整采集的快照正常回滚（不回归）', async () => {
       { match: /^undo shutdown$/i, respond: () => ({ text: '' }) },
       {
         match: /^ip address 10\.0\.0\.1 255\.255\.255\.0$/i,
-        respond: () => ({ text: '' })
+        respond: () => { address = ' ip address 10.0.0.1 255.255.255.0'; return { text: '' } }
       }
     ]
   })

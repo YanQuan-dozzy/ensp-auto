@@ -49,6 +49,7 @@ const api: RendererApi = {
       opts?: {
         rootId?: string | null
         startNodeId?: string | null
+        reuseRoot?: boolean
         attachments?: Attachment[]
         planMode?: boolean
       }
@@ -192,6 +193,7 @@ const api: RendererApi = {
     save: (input) => ipcRenderer.invoke(INVOKE.skillSave, input),
     remove: (id: string) => ipcRenderer.invoke(INVOKE.skillRemove, { id }),
     setEnabled: (ids: string[]) => ipcRenderer.invoke(INVOKE.skillSetEnabled, { ids }),
+    setOneEnabled: (id: string, enabled: boolean) => ipcRenderer.invoke(INVOKE.skillSetEnabled, { id, enabled }),
     importFiles: () => ipcRenderer.invoke(INVOKE.skillImportFiles),
     importDirectory: () => ipcRenderer.invoke(INVOKE.skillImportDirectory),
     importPath: (filePath: string) =>

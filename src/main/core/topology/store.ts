@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { emptyTopology, linkKey, mergeLayers, type Topology, type TopologyLink, type TopologyNode } from './model'
 import { linkIdentity } from '@shared/topology-link'
+import { deriveTopology, type TopologyProbe } from './fromNeighbors'
 import { atomicWriteJsonSync } from '../fs/atomic'
 
 /**
@@ -11,9 +12,7 @@ import { atomicWriteJsonSync } from '../fs/atomic'
  * - discovered 来源二：LLDP 实采推导
  * - manual     来源三：画布手动补画（坐标/名称覆盖）
  *
- * v0.6（F-5.6）：删除墓碑（deleted 标记）放在 manual 层内持久化。
- * applyManual 是「整体替换 manual 层」，若原样替换会把墓碑冲掉导致删除的
- * 节点/链路在刷新或重启后复活，因此替换时把 manual 层里既有的墓碑重新并入。
+ * applyManual 按节点或链路标识合并变更，未涉及的条目与删除墓碑保留。
  *
  * 职责：持有三层 → 变化持久化（JSON 文件）→ 变化通知（Services 转发 topology:updated）。
  * 不依赖 Electron 与网络，便于测试。
@@ -40,6 +39,7 @@ interface Persisted {
 }
 
 export class TopologyStore {
+  private pendingRefresh: AbortController | null = null
   private fileLayer: Topology | null = null
   private discoveredLayer: Topology = emptyTopology()
   private manualLayer: { nodes: TopologyNode[]; links: TopologyLink[] } = { nodes: [], links: [] }
@@ -64,7 +64,7 @@ export class TopologyStore {
       discovered: this.discoveredLayer,
       manual: this.manualLayer,
       fileSourcePath: this.fileSourcePathValue,
-      projects: structuredClone(this.projects)
+      projects: this.projects
     }
   }
 
@@ -83,24 +83,7 @@ export class TopologyStore {
           this.projects = sanitizeProjects(parsed.projects)
         }
 
-        // 数据自愈清洗：若当前存在 fileLayer，清理 manualLayer 中不属于该文件的幽灵节点（非 m-node- 自定义节点）
-        if (this.fileLayer && this.fileLayer.nodes.length > 0) {
-          const fileNodeIds = new Set(this.fileLayer.nodes.map((n) => n.id.toLowerCase()))
-          const fileNodeNames = new Set(this.fileLayer.nodes.map((n) => n.name.toLowerCase()))
-          this.manualLayer.nodes = this.manualLayer.nodes.filter(
-            (n) =>
-              n.id.startsWith('m-node-') ||
-              fileNodeIds.has(n.id.toLowerCase()) ||
-              fileNodeNames.has(n.name.toLowerCase())
-          )
-          const validNodeIds = new Set([
-            ...this.fileLayer.nodes.map((n) => n.id),
-            ...this.manualLayer.nodes.map((n) => n.id)
-          ])
-          this.manualLayer.links = this.manualLayer.links.filter(
-            (l) => validNodeIds.has(l.from) && validNodeIds.has(l.to)
-          )
-        }
+        this.pruneManual()
       } else {
         // 兼容 v0.3 旧格式 {nodes, links, updatedAt}（当时是合并结果，视为 discovered 层）
         const legacy = sanitizeTopology(parsed as Topology)
@@ -113,6 +96,39 @@ export class TopologyStore {
       this.fileSourcePathValue = null
       this.projects = {}
     }
+  }
+
+  /** 重启、重导入和切换工程用同一套规则，避免已删除的设备留下孤立连线。 */
+  private pruneManual(): void {
+    if (!this.fileLayer) return
+    const nodes = [...this.fileLayer.nodes, ...this.discoveredLayer.nodes]
+    const ids = new Set(nodes.map((n) => n.id))
+    const aliases = new Map<string, string | null>()
+    for (const n of nodes) {
+      for (const key of [n.id, n.name, n.deviceId]) {
+        if (!key) continue
+        const lower = key.toLowerCase()
+        aliases.set(lower, aliases.has(lower) && aliases.get(lower) !== n.id ? null : n.id)
+      }
+    }
+    const remap = new Map<string, string>()
+    const manual = new Map<string, TopologyNode>()
+    for (const n of this.manualLayer.nodes) {
+      const id = n.id.startsWith('m-node-') || ids.has(n.id) ? n.id
+        : aliases.get(n.id.toLowerCase()) ?? aliases.get(n.name.toLowerCase())
+      if (!id) continue
+      remap.set(n.id, id)
+      manual.set(id, id === n.id ? n : { ...n, id })
+    }
+    const endpoint = (id: string): string | undefined =>
+      remap.get(id) ?? (ids.has(id) ? id : aliases.get(id.toLowerCase()) ?? undefined)
+    const links: TopologyLink[] = []
+    for (const link of this.manualLayer.links) {
+      const from = endpoint(link.from)
+      const to = endpoint(link.to)
+      if (from && to && from !== to) links.push({ ...link, from, to })
+    }
+    this.manualLayer = { nodes: [...manual.values()], links }
   }
 
   private persist(): void {
@@ -137,7 +153,7 @@ export class TopologyStore {
         this.discoveredLayer = baseline.discovered
         this.manualLayer = baseline.manual
         this.fileSourcePathValue = baseline.fileSourcePath
-        this.projects = structuredClone(baseline.projects)
+        this.projects = baseline.projects
       }
       throw e
     }
@@ -146,12 +162,14 @@ export class TopologyStore {
       discovered: this.discoveredLayer,
       manual: this.manualLayer,
       fileSourcePath: this.fileSourcePathValue,
-      projects: structuredClone(this.projects)
+      projects: this.projects
     }
   }
 
-  private publish(): void {
-    this.opts.onChange?.(this.snapshot())
+  private publish(): Topology {
+    const snapshot = this.snapshot()
+    this.opts.onChange?.(snapshot)
+    return snapshot
   }
 
   /** 当前三层合并结果（深拷贝，调用方自由修改不影响内部状态） */
@@ -160,10 +178,32 @@ export class TopologyStore {
   }
 
   /** 整体替换 discovered 层（实采推导）；file/manual 层保留 */
-  set(t: Topology): void {
+  set(t: Topology): Topology {
     this.discoveredLayer = { ...t, updatedAt: Date.now() }
     this.persist()
-    this.publish()
+    this.pendingRefresh?.abort()
+    return this.publish()
+  }
+
+  /** 界面与代理共享一次刷新顺序。切换文件、清空或新刷新会让在途结果失效。 */
+  async refresh(probes: readonly TopologyProbe[], caller?: AbortSignal): Promise<Topology> {
+    caller?.throwIfAborted()
+    this.pendingRefresh?.abort()
+    const request = new AbortController()
+    this.pendingRefresh = request
+    const signal = caller ? AbortSignal.any([caller, request.signal]) : request.signal
+    try {
+      if (!probes.length) throw new Error('没有已连接设备，已保留原拓扑')
+      const next = await deriveTopology(probes, { signal, requireComplete: true })
+      signal.throwIfAborted()
+      this.pendingRefresh = null
+      return this.set(next)
+    } catch (error) {
+      if (request.signal.aborted) throw new Error('拓扑已切换或已有更新的刷新请求，已忽略旧结果')
+      throw error
+    } finally {
+      if (this.pendingRefresh === request) this.pendingRefresh = null
+    }
   }
 
   /**
@@ -173,12 +213,14 @@ export class TopologyStore {
    *   防止旧工程节点泄漏到新工程画布上（单一文件持久化保存与导入更新）；
    * - 同文件更新时仅剔除新文件中已不存在的废弃手动节点。
    */
-  setFile(t: Topology, sourcePath?: string | null): void {
+  setFile(t: Topology, sourcePath?: string | null): Topology {
     const nextPath = sourcePath !== undefined ? sourcePath : this.fileSourcePathValue
     const switchingProject = !!(nextPath && this.fileSourcePathValue && nextPath !== this.fileSourcePathValue)
     const isNewFile = !!(nextPath && (!this.fileSourcePathValue || switchingProject))
 
     if (this.fileSourcePathValue) {
+      // 写时复制项目表，日常拖动节点无需深拷贝所有历史工程。
+      this.projects = { ...this.projects }
       this.projects[this.fileSourcePathValue] = {
         sourcePath: this.fileSourcePathValue,
         manual: structuredClone(this.manualLayer),
@@ -191,32 +233,14 @@ export class TopologyStore {
 
     if (isNewFile) {
       const cached = nextPath ? this.projects[nextPath] : undefined
-      if (cached?.manual) {
-        const fileNodeIds = new Set(t.nodes.map((n) => n.id.toLowerCase()))
-        const fileNodeNames = new Set(t.nodes.map((n) => n.name.toLowerCase()))
-        this.manualLayer = {
-          nodes: cached.manual.nodes.filter(
-            (n) => n.id.startsWith('m-node-') || fileNodeIds.has(n.id.toLowerCase()) || fileNodeNames.has(n.name.toLowerCase())
-          ),
-          links: cached.manual.links
-        }
-      } else {
-        this.manualLayer = { nodes: [], links: [] }
-      }
+      this.manualLayer = cached?.manual ?? { nodes: [], links: [] }
       this.discoveredLayer = emptyTopology()
-    } else {
-      const fileNodeIds = new Set(t.nodes.map((n) => n.id.toLowerCase()))
-      const fileNodeNames = new Set(t.nodes.map((n) => n.name.toLowerCase()))
-      this.manualLayer = {
-        nodes: this.manualLayer.nodes.filter(
-          (n) => n.id.startsWith('m-node-') || fileNodeIds.has(n.id.toLowerCase()) || fileNodeNames.has(n.name.toLowerCase())
-        ),
-        links: this.manualLayer.links
-      }
     }
+    this.pruneManual()
 
     this.persist()
-    this.publish()
+    this.pendingRefresh?.abort()
+    return this.publish()
   }
 
   /** 记录 file 层来源 .topo 路径并持久化 */
@@ -224,6 +248,7 @@ export class TopologyStore {
     if (this.fileSourcePathValue === path) return
     this.fileSourcePathValue = path
     this.persist()
+    this.pendingRefresh?.abort()
   }
 
   get fileSourcePath(): string | null {
@@ -277,8 +302,7 @@ export class TopologyStore {
 
     this.manualLayer = { nodes: [...nodes.values()], links: [...links.values()] }
     this.persist()
-    this.publish()
-    return this.snapshot()
+    return this.publish()
   }
 
   /**
@@ -350,12 +374,12 @@ export class TopologyStore {
 
     this.manualLayer = { nodes: [...keepNodes, ...tombNodes], links: [...keepLinks, ...tombLinks] }
     this.persist()
-    this.publish()
-    return this.snapshot()
+    return this.publish()
   }
 
-  clear(): void {
+  clear(): Topology {
     if (this.fileSourcePathValue) {
+      this.projects = { ...this.projects }
       delete this.projects[this.fileSourcePathValue]
     }
     this.fileLayer = null
@@ -363,7 +387,8 @@ export class TopologyStore {
     this.discoveredLayer = emptyTopology()
     this.manualLayer = { nodes: [], links: [] }
     this.persist()
-    this.publish()
+    this.pendingRefresh?.abort()
+    return this.publish()
   }
 }
 

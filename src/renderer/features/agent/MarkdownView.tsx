@@ -1,6 +1,6 @@
-import { memo, type ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
+import { lazy, memo, Suspense, type ReactNode } from 'react'
+
+const ReactMarkdown = lazy(() => import('./FormattedMarkdown'))
 
 /**
  * 消息正文的 Markdown 渲染（v2.2）。
@@ -37,7 +37,9 @@ export const MarkdownView = memo(function MarkdownView({
       {streaming ? (
         <div className="md-streaming">{text}</div>
       ) : (
-        <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+        <Suspense fallback={<div className="md-streaming">{text}</div>}>
+          <ReactMarkdown text={text} />
+        </Suspense>
       )}
     </div>
   )

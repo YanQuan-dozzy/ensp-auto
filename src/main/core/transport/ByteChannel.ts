@@ -61,27 +61,33 @@ class SocketChannel implements ByteChannel {
  * 建立 TCP 字节管道（telnet 传输）。
  * connect / timeout / error 收敛为一个 Promise：失败 reject，成功返回可用通道。
  */
-export function connectTcp(host: string, port: number, timeoutMs: number): Promise<ByteChannel> {
+export function connectTcp(host: string, port: number, timeoutMs: number, signal?: AbortSignal): Promise<ByteChannel> {
   return new Promise<ByteChannel>((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('已取消设备连接'))
     const sock = net.createConnection({ host, port })
     sock.setNoDelay(true)
-    let settled = false
+    const cleanup = (): void => {
+      sock.setTimeout(0)
+      sock.off('connect', done)
+      sock.off('error', onErr)
+      sock.off('timeout', onTimeout)
+      signal?.removeEventListener('abort', onCancel)
+    }
     const fail = (e: Error): void => {
-      if (settled) return
-      settled = true
-      sock.removeAllListeners()
+      cleanup()
       sock.destroy()
       reject(e)
     }
     const done = (): void => {
-      if (settled) return
-      settled = true
-      sock.off('error', onErr)
+      cleanup()
       resolve(new SocketChannel(sock))
     }
+    const onCancel = (): void => fail(new Error('已取消设备连接'))
+    const onTimeout = (): void => fail(new Error(`连接超时（${timeoutMs}ms）`))
     const onErr = (e: Error): void => fail(new Error(`连接错误：${e.message}`))
+    signal?.addEventListener('abort', onCancel, { once: true })
     sock.setTimeout(timeoutMs)
-    sock.once('timeout', () => fail(new Error(`连接超时（${timeoutMs}ms）`)))
+    sock.once('timeout', onTimeout)
     sock.once('error', onErr)
     sock.once('connect', done)
   })

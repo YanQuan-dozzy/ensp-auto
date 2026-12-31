@@ -1,3 +1,4 @@
+import { readEvidence } from '../core/verify/evidence'
 import type { Device } from '@shared/types'
 import { maxParallelOf, runGroupedBounded } from '@shared/concurrency'
 import { fail, failFromCommand, ok, Type, type ToolSpec } from './registry'
@@ -12,6 +13,7 @@ import {
   parseInterfaceBrief,
   parseNatOutbound,
   parseNatServer,
+  parseNetwork,
   parsePingOutput,
   parseRoutingTable,
   routeMatches,
@@ -58,10 +60,7 @@ export const verifyPing: ToolSpec<{ from: string; target: string }> = {
       return fail('BAD_PARAM', `目标不是合法 IPv4：${args.target}`, { ms: Date.now() - t0 })
     }
 
-    const r = await session.exec(`ping -c 3 ${args.target}`, {
-      timeoutMs: 20000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const r = await readEvidence(session, `ping -c 3 ${args.target}`, 20000, ctx.signal)
     const meta = { ms: Date.now() - t0, deviceId: args.from, settled: r.settled }
     // N26：ping 不通时命令可能整体不算 ok，但回显里有统计行 —— 判据与 check_experiment 同一份
     if (!r.ok && !isTolerablePingFailure(r)) {
@@ -101,25 +100,24 @@ export const verifyConnectivity: ToolSpec<{ deviceIds?: string[] }> = {
   },
   handler: async (args, ctx) => {
     const t0 = Date.now()
-    const sessions = args.deviceIds?.length
-      ? args.deviceIds.map((id) => ctx.sessions.get(id)).filter((s): s is NonNullable<typeof s> => !!s)
-      : ctx.sessions.list().filter((d: Device) => d.connected).map((d) => ctx.sessions.get(d.id)).filter((s): s is NonNullable<typeof s> => !!s)
+    const ids = args.deviceIds?.length
+      ? [...new Set(args.deviceIds)]
+      : ctx.sessions.list().filter((d: Device) => d.connected).map((d) => d.id)
+    const targets = ids.map((id) => ({ id, session: ctx.sessions.get(id) }))
 
-    if (sessions.length === 0) {
+    if (!targets.some((target) => target.session)) {
       return fail('NOT_CONNECTED', '没有可检查的已连接设备（或用 deviceIds 显式指定）', { ms: Date.now() - t0 })
     }
 
     const report: Array<Record<string, unknown>> = []
     // v2.5：跨设备并发（同设备只回一条 display interface brief，天然没有设备内并发）
     const perDevice = await runGroupedBounded(
-      sessions,
-      (s) => s.id,
+      targets,
+      (target) => target.id,
       maxParallelOf(ctx.settings),
-      async (s): Promise<Record<string, unknown>> => {
-        const r = await s.exec('display interface brief', {
-          timeoutMs: 12000,
-          ...(ctx.signal ? { signal: ctx.signal } : {})
-        })
+      async ({ id, session: s }): Promise<Record<string, unknown>> => {
+        if (!s) return { deviceId: id, error: '设备未连接', verdict: 'error' }
+        const r = await readEvidence(s, 'display interface brief', 12000, ctx.signal)
         if (!r.ok) {
           return { deviceId: s.id, name: s.name, error: r.error ?? '命令执行失败', verdict: 'error' }
         }
@@ -138,6 +136,7 @@ export const verifyConnectivity: ToolSpec<{ deviceIds?: string[] }> = {
       },
       ctx.signal
     )
+    if (ctx.signal?.aborted) return fail('ABORTED', '任务已停止', { ms: Date.now() - t0 })
     for (const row of perDevice) if (row) report.push(row)
 
     const upCount = report.filter((r) => r.verdict === 'up').length
@@ -145,7 +144,7 @@ export const verifyConnectivity: ToolSpec<{ deviceIds?: string[] }> = {
       {
         devices: report,
         summary: `检查 ${report.length} 台设备：${upCount} 台有接口在线`,
-        allUp: upCount === report.length
+        allUp: upCount === targets.length
       } as never,
       { ms: Date.now() - t0 }
     )
@@ -175,16 +174,13 @@ export const verifyDhcp: ToolSpec<{ server: string }> = {
       return fail('NOT_CONNECTED', `设备未连接：${args.server}`, { ms: Date.now() - t0 })
     }
 
-    const cfg = await session.exec('display current-configuration | include dhcp', {
-      timeoutMs: 15000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
-    const configured = cfg.ok && hasDhcpConfig(cfg.clean)
+    const cfg = await readEvidence(session, 'display current-configuration | include dhcp', 15000, ctx.signal)
+    if (!cfg.ok) return failFromCommand(cfg, 'FAILED', { ms: Date.now() - t0, deviceId: args.server })
+    if (ctx.signal?.aborted) return fail('ABORTED', '任务已停止', { ms: Date.now() - t0 })
+    const configured = hasDhcpConfig(cfg.clean)
 
-    const poolsRes = await session.exec('display ip pool', {
-      timeoutMs: 15000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const poolsRes = await readEvidence(session, 'display ip pool', 15000, ctx.signal)
+    if (poolsRes.errorCode === 'ABORTED') return failFromCommand(poolsRes, 'ABORTED', { ms: Date.now() - t0 })
     let pools: DhcpPool[] = []
     let poolWarn: string | undefined
     if (poolsRes.ok) {
@@ -193,12 +189,13 @@ export const verifyDhcp: ToolSpec<{ server: string }> = {
       poolWarn = poolsRes.error ?? 'display ip pool 执行失败'
     }
 
-    const verdict = !configured ? 'not-configured' : pools.length > 0 ? 'configured' : 'partial'
+    const verdict = !poolsRes.ok ? 'partial' : !configured ? 'not-configured' : pools.length > 0 ? 'configured' : 'partial'
     return ok(
       {
         server: args.server,
         dhcpConfigured: configured,
-        pools,
+        pools: pools.slice(0, 12),
+        poolCount: pools.length,
         verdict,
         ...(poolWarn ? { warning: poolWarn } : {})
       } as never,
@@ -237,14 +234,14 @@ export const verifyRoute: ToolSpec<{ deviceId: string; destination?: string }> =
     if (!session) {
       return fail('NOT_CONNECTED', `设备未连接：${args.deviceId}`, { ms: Date.now() - t0 })
     }
-    const r = await session.exec('display ip routing-table', {
-      timeoutMs: 15000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const dest = args.destination?.trim()
+    if (dest && !isIpv4Address(dest) && !parseNetwork(dest)) {
+      return fail('BAD_PARAM', '路由目标需要合法的 IPv4 地址或 CIDR 网段', { ms: Date.now() - t0 })
+    }
+    const r = await readEvidence(session, 'display ip routing-table', 15000, ctx.signal)
     const meta = { ms: Date.now() - t0, deviceId: args.deviceId, settled: r.settled }
     if (!r.ok) return failFromCommand(r, 'FAILED', meta)
     const entries = parseRoutingTable(r.clean)
-    const dest = args.destination
     if (!dest) {
       return ok({ routeCount: entries.length, entries: entries.slice(0, 40) } as never, meta)
     }
@@ -264,7 +261,7 @@ export const verifyRoute: ToolSpec<{ deviceId: string; destination?: string }> =
         matchedCount: matched.length,
         matched: matched.slice(0, 10),
         bestMatch: preferred ?? null,
-        verdict: preferred && preferred.protocol !== 'UNR' ? 'reachable' : 'absent',
+        verdict: preferred && preferred.protocol.toUpperCase() !== 'UNR' ? 'reachable' : 'absent',
         ...(matched.length === 0
           ? { hint: '路由表中无匹配条目；若该目标走默认路由可达，请确认 0.0.0.0/0 条目已配置且回显包含它' }
           : {})
@@ -298,10 +295,7 @@ export const verifyArp: ToolSpec<{ deviceId: string; ip?: string }> = {
     if (!session) {
       return fail('NOT_CONNECTED', `设备未连接：${args.deviceId}`, { ms: Date.now() - t0 })
     }
-    const r = await session.exec('display arp', {
-      timeoutMs: 15000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    const r = await readEvidence(session, 'display arp', 15000, ctx.signal)
     const meta = { ms: Date.now() - t0, deviceId: args.deviceId, settled: r.settled }
     if (!r.ok) return failFromCommand(r, 'FAILED', meta)
     const entries = parseArpTable(r.clean)
@@ -342,16 +336,13 @@ export const verifyNat: ToolSpec<{ deviceId: string }> = {
     if (!session) {
       return fail('NOT_CONNECTED', `设备未连接：${args.deviceId}`, { ms: Date.now() - t0 })
     }
-    const ob = await session.exec('display nat outbound', {
-      timeoutMs: 12000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
-    const obEntries = ob.ok ? parseNatOutbound(ob.clean) : []
-    const sr = await session.exec('display nat server', {
-      timeoutMs: 12000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
-    const srEntries = sr.ok ? parseNatServer(sr.clean) : []
+    const ob = await readEvidence(session, 'display nat outbound', 12000, ctx.signal)
+    if (!ob.ok) return failFromCommand(ob, 'FAILED', { ms: Date.now() - t0, deviceId: args.deviceId })
+    if (ctx.signal?.aborted) return fail('ABORTED', '任务已停止', { ms: Date.now() - t0 })
+    const obEntries = parseNatOutbound(ob.clean)
+    const sr = await readEvidence(session, 'display nat server', 12000, ctx.signal)
+    if (!sr.ok) return failFromCommand(sr, 'FAILED', { ms: Date.now() - t0, deviceId: args.deviceId })
+    const srEntries = parseNatServer(sr.clean)
     const verdict = obEntries.length || srEntries.length ? 'configured' : 'not-configured'
     return ok(
       {
@@ -391,14 +382,14 @@ export const verifyEthTrunk: ToolSpec<{ deviceId: string; trunkId?: number }> = 
     if (!session) {
       return fail('NOT_CONNECTED', `设备未连接：${args.deviceId}`, { ms: Date.now() - t0 })
     }
-    const cmd = args.trunkId ? `display eth-trunk ${args.trunkId}` : 'display eth-trunk'
-    const r = await session.exec(cmd, {
-      timeoutMs: 12000,
-      ...(ctx.signal ? { signal: ctx.signal } : {})
-    })
+    if (args.trunkId !== undefined && (!Number.isSafeInteger(args.trunkId) || args.trunkId < 0)) {
+      return fail('BAD_PARAM', '聚合组号必须是非负整数', { ms: Date.now() - t0 })
+    }
+    const cmd = args.trunkId !== undefined ? `display eth-trunk ${args.trunkId}` : 'display eth-trunk'
+    const r = await readEvidence(session, cmd, 12000, ctx.signal)
     const meta = { ms: Date.now() - t0, deviceId: args.deviceId, settled: r.settled }
     if (!r.ok) return failFromCommand(r, 'FAILED', meta)
-    const info = parseEthTrunk(r.clean)
+    const info = parseEthTrunk(r.clean, args.trunkId)
     if (!info) {
       return ok({ verdict: 'absent', trunkId: args.trunkId ?? null, members: [] } as never, meta)
     }

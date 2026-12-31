@@ -11,16 +11,6 @@ import { activeProfile } from '@shared/profiles'
 import { blockedImagesForSend } from '@shared/image-attach'
 
 /**
- * 本轮用量累加器（v2.10，P6）。
- *
- * 为什么放模块级而不是 store state：它只在「本轮进行中」有意义，
- * 且每收到一个 `usage` 事件就更新一次 —— 塞进 zustand 会让每次模型往返
- * 都触发一轮无关的组件重渲染（用量行要到本轮结束才显示）。
- * 收尾时把它折进 `finish` 消息（那一刻才进 store），之后就没人再读它。
- */
-let turnUsage: TurnUsage = EMPTY_TURN_USAGE
-
-/**
  * R9（PERF-MEM-REVIEW-2026-09-29 §4.3）：渲染层 `tool.raw` 的**总字符预算**。
  *
  * 展示侧一直有上限（`RAW_COLLAPSE_LINES = 24`，折叠显示），但**存储侧没有**：
@@ -89,8 +79,11 @@ export function agentActions(
   | 'clearConversation'
   | 'applyAgentEvent'
 > {
+  // 每轮累计值在结束时一次性写入消息，避免每次模型往返触发全局订阅。
+  let turnUsage: TurnUsage = EMPTY_TURN_USAGE
+  let turnModel: string | undefined
   return {
-    async send(text) {
+    async send(text, options) {
       const trimmed = text.trim()
       if (!trimmed) return
 
@@ -118,7 +111,8 @@ export function agentActions(
       }
 
       // v1.5：附件随本轮一起提交，气泡里把文件名显出来（正文内容不进消息流）
-      const attachments = get().attachments
+      // 重跑历史指令时不发送用户为下一条草稿选中的附件。
+      const attachments = options?.regenerate ? [] : get().attachments
       /**
        * v2.22（F17）：图片 + 不支持图片的模型 → **不发**。
        *
@@ -140,17 +134,22 @@ export function agentActions(
         ? `${trimmed}\n\n📎 ${attachments.map((a) => a.name).join('、')}`
         : trimmed
 
+      get().invalidateSessionView()
       set((s) => ({
-        messages: [...s.messages, { kind: 'user', id: nextId(), text: bubble, createdAt: Date.now() }],
+        messages: options?.reuseRoot
+          ? s.messages
+          : [...s.messages, { kind: 'user', id: nextId(), text: bubble, createdAt: Date.now() }],
         agentRunning: true,
-        attachments: []
+        attachments: options?.regenerate ? s.attachments : []
       }))
       // v2.10：新一轮开始 —— 用量累加器必须清零，否则上一轮的数字会串到本轮尾部
       turnUsage = EMPTY_TURN_USAGE
+      turnModel = activeProfile(get().settings.agent).label
       try {
         await window.api.agent.run(SESSION_ID, trimmed, {
           rootId: get().activeRootId,
           startNodeId: get().activeStartNodeId,
+          reuseRoot: options?.reuseRoot,
           attachments,
           // v2.7：计划模式是「本轮指令」的属性，不是全局设置 —— 开着它发一条就只探索不出手，
           // 发完自动关掉，免得用户忘关之后每条指令都变成只出方案。
@@ -162,6 +161,7 @@ export function agentActions(
       } catch (e) {
         set((s) => ({
           agentRunning: false,
+          attachments: mergeAttachments(attachments, s.attachments),
           messages: [
             ...s.messages,
             { kind: 'system', id: nextId(), text: e instanceof Error ? e.message : String(e), tone: 'error' }
@@ -340,6 +340,8 @@ export function agentActions(
     },
 
     clearConversation() {
+      if (get().agentRunning) return
+      get().invalidateSessionView()
       // R3：streamingText 必须一起清 —— 它是消息流末尾那条虚拟段，
       // 留着会让「空会话」凭空多出一段正在流式的正文
       set({ messages: [], streamingText: null, gate: null, question: null, queueHint: 0 })
@@ -351,6 +353,10 @@ export function agentActions(
       // 流式期间每个 token 都进来一次，一轮长回答几百个 token × 300~500 个订阅
       // = 每秒几万次纯空转，而这个值恒为 'react'，永远不会变。
       if (get().agentRuntime !== runtime) set({ agentRuntime: runtime })
+      if (event.type === 'discard_partial') {
+        set((s) => ({ streamingText: s.streamingText?.slice(0, -event.chars) || null }))
+        return
+      }
       // R3：任何**不是** text 的事件都意味着「这段流式正文到此收束」——
       // 先把它并进 messages（若非空），后面各 case 才能安全地往 messages 尾部追加，
       // 顺序与旧的「直接进 messages」完全一致。
@@ -396,31 +402,27 @@ export function agentActions(
             ]
           }))
           break
-        case 'tool_end':
-          set((s) => {
-            const next = [...s.messages]
-            for (let i = next.length - 1; i >= 0; i--) {
-              const m = next[i]!
-              if (m.kind === 'tool' && m.callId === event.callId) {
-                next[i] = {
-                  ...m,
-                  status: event.ok ? 'ok' : 'fail',
-                  ms: event.ms,
-                  summary: event.summary,
-                  ...(event.raw ? { raw: event.raw } : {}),
-                  ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-                  // v2.9：结构化载荷只走「活事件」这条路，不透传到会话树
-                  //（重放时 summary 已足够，树里不该塞结果正文）
-                  ...(event.data !== undefined ? { data: event.data } : {})
-                }
-                break
-              }
-            }
-            // R9：每次落一条新回显后校一次预算 —— 只在校验为「超了」时换引用，
-            // 正常路径（没超）原样返回，不多触发一次渲染管线重算。
-            return { messages: evictOldRawText(next) }
-          })
+        case 'tool_end': {
+          const messages = get().messages
+          const i = messages.findLastIndex((m) => m.kind === 'tool' && m.callId === event.callId)
+          const m = messages[i]
+          if (m?.kind !== 'tool') break
+          const next = [...messages]
+          next[i] = {
+            ...m,
+            status: event.ok ? 'ok' : 'fail',
+            ms: event.ms,
+            summary: event.summary,
+            ...(event.raw ? { raw: event.raw } : {}),
+            ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+            // v2.9：结构化载荷只走「活事件」这条路，不透传到会话树
+            //（重放时 summary 已足够，树里不该塞结果正文）
+            ...(event.data !== undefined ? { data: event.data } : {})
+          }
+          set({ messages: event.raw ? evictOldRawText(next) : next })
+          if (event.ok && m.name === 'scan_devices') void get().refreshDevices()
           break
+        }
         case 'gate_request':
           set({ gate: { gateId: event.gateId, name: event.name, args: event.args, reason: event.reason } })
           break
@@ -459,23 +461,7 @@ export function agentActions(
         case 'usage':
           // v2.10：不论占比高低都要累加 —— 尾部用量行展示的是「本轮累计」，
           // 只在过半时才记会把小任务的数字算漏（老逻辑的过半提示仍保留）。
-          turnUsage = accumulateUsage(
-            turnUsage,
-            {
-              promptTokens: event.promptTokens,
-              outputTokens: event.outputTokens,
-              // v2.28：缓存分项一并累加。provider 没给（老端点）就不带这三个键 ——
-              // 传 0 会让命中率计算的分母凭空多出 0，看上去和「确实全都没命中」一样。
-              ...(event.cacheReadTokens !== undefined
-                ? {
-                    cacheReadTokens: event.cacheReadTokens,
-                    cacheWriteTokens: event.cacheWriteTokens ?? 0,
-                    freshInputTokens: event.freshInputTokens ?? 0
-                  }
-                : {})
-            },
-            { measured: event.measured, contextWindow: event.contextWindow, ratio: event.ratio }
-          )
+          turnUsage = accumulateUsage(turnUsage, event, event)
           // v2.6：真实用量。只在过半时才提示，否则每一轮都插一行会把对话淹掉。
           // （展示形态是 P5 的事，这里先保证「测到的数字用户看得见」。）
           if (event.ratio >= 0.5) {
@@ -542,6 +528,7 @@ export function agentActions(
         case 'session_bound':
           // v2.12：本轮任务的会话根 ID。新建会话时 root 由主进程 createRoot 产生，
           // 渲染层此前无从得知 —— 消息删除/重新生成都依赖它定位会话树。
+          turnModel = event.model ?? turnModel
           set({ activeRootId: event.rootId })
           break
         case 'plan_reviewed':
@@ -572,8 +559,8 @@ export function agentActions(
           break
         case 'done': {
           // v2.10：把本轮累计用量与所用模型折进收尾消息 —— 用量行只在这条上渲染。
-          // 模型取收尾当刻的活跃档案（切档发生在两轮之间，本轮用的是哪个就是哪个）。
-          const profile = activeProfile(get().settings.agent)
+          const model = turnModel ?? activeProfile(get().settings.agent).label
+          turnModel = undefined
           const usage = turnUsage
           turnUsage = EMPTY_TURN_USAGE
           set((s) => ({
@@ -593,7 +580,7 @@ export function agentActions(
                 reason: event.reason,
                 ms: event.ms,
                 usage,
-                model: profile.label
+                model
               }
             ]
           }))

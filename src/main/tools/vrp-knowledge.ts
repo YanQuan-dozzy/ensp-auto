@@ -1,5 +1,5 @@
 import { Type } from './registry'
-import { ok, type ToolSpec } from './registry'
+import { fail, ok, type ToolSpec } from './registry'
 import { listTopics, lookupVrpTopic } from '../core/knowledge/vrp-commands'
 import { listVrpErrorCodes } from '../core/knowledge/vrp-errors'
 
@@ -34,23 +34,26 @@ export const lookupVrpCommand: ToolSpec<{ topic: string }> = {
       topic: Type.String({
         description:
           '主题关键词，如 "ospf"、"静态路由"、"vlan trunk"、"acl"；' +
-          '也可以是命令关键字 / 报错现象（如 "allow-pass"、"反掩码"）；留空返回全部主题清单'
+          '也可粘贴完整命令、报错现象或错误码（如 "allow-pass"、"反掩码"、"BAD_PARAM"）；留空返回全部主题清单'
       })
     },
     { additionalProperties: false }
   ),
   summarize: (args, result) => {
     const d = result.data as
-      | { matched?: boolean; entry?: { title?: string }; matchedBy?: string }
+      | { matched?: boolean; title?: string; matchedBy?: string; diagnosis?: { code: string } }
       | undefined
-    if (d?.matched && d.entry?.title) {
+    if (d?.matched && d.title) {
       const via = d.matchedBy === 'content' ? '（正文命中）' : ''
-      return `命令查询：${d.entry.title}${via}`
+      return `命令查询：${d.title}${via}${d.diagnosis ? ' · ' + d.diagnosis.code : ''}`
     }
     return `命令查询：${args.topic || '（全量清单）'}`
   },
   handler: async (args, _ctx) => {
     const t0 = Date.now()
+    if (args?.topic !== undefined && typeof args.topic !== 'string') {
+      return fail('BAD_PARAM', 'topic 必须是字符串', { ms: Date.now() - t0 })
+    }
     const topic = (args?.topic ?? '').trim()
 
     // 空 topic 不是错误：直接把全量清单给模型，省掉一次「猜主题名」的失败往返
@@ -86,6 +89,8 @@ export const lookupVrpCommand: ToolSpec<{ topic: string }> = {
         topic: r.entry!.id,
         title: r.entry!.title,
         matchedBy: r.matchedBy ?? 'exact',
+        ...(r.diagnosis ? { diagnosis: r.diagnosis } : {}),
+        ...(r.matchedCommands ? { matchedCommands: r.matchedCommands } : {}),
         // 正文命中的主题不一定完全对题 —— 明确提示先核对再照抄
         ...(r.matchedBy === 'content'
           ? { note: '本次是按正文关键字命中的相关主题，请先核对下面的 summary 是否与你的场景一致再照抄命令。' }

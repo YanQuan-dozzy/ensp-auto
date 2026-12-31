@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { validateUserDataTarget } from './usage'
 
 /**
  * 数据目录迁移（纯 Node，不依赖 Electron）。
@@ -66,15 +67,12 @@ export interface MigrateOptions {
 const yieldToLoop = (): Promise<void> => new Promise((r) => setImmediate(r))
 
 /**
- * 异步枚举待拷贝文件（相对路径），跳过排除项与目标目录自身。
+ * 异步枚举待拷贝文件（相对路径），只在根目录跳过 Chromium 缓存等排除项。
  *
  * `skipped` 收非常规项（符号链接 / FIFO / socket 等）：它们不会被复制，
  * 但必须回传给调用方 —— 见 MigrateResult 里「跳过项必须回传」的纪律（N43）。
  */
-async function collectFiles(
-  srcDir: string,
-  destDir: string
-): Promise<{ rels: string[]; skipped: string[] }> {
+async function collectFiles(srcDir: string): Promise<{ rels: string[]; skipped: string[] }> {
   const rels: string[] = []
   const skipped: string[] = []
 
@@ -83,12 +81,12 @@ async function collectFiles(
     try {
       entries = await fs.promises.readdir(current, { withFileTypes: true })
     } catch {
+      skipped.push(path.relative(srcDir, current) || '.')
       return
     }
     for (const ent of entries) {
-      if (EXCLUDED_NAMES.has(ent.name)) continue
+      if (current === srcDir && EXCLUDED_NAMES.has(ent.name)) continue
       const full = path.join(current, ent.name)
-      if (path.resolve(full) === destDir) continue
       if (ent.isSymbolicLink()) {
         // N43：软链一律不跟随。旧实现只处理 isDirectory/isFile，软链被**静默**跳过
         //（既不复制也不回传）→ 用户看到「迁移完成但少了几个文件」。而且一旦跟随目录软链，
@@ -109,6 +107,21 @@ async function collectFiles(
   return { rels, skipped }
 }
 
+/** 逐层检查目标子目录，避免通过已存在的 junction / 软链接把文件复制到目录外。 */
+async function ensureParent(root: string, rel: string): Promise<void> {
+  let current = root
+  for (const part of rel.split(path.sep).slice(0, -1)) {
+    current = path.join(current, part)
+    try {
+      const st = await fs.promises.lstat(current)
+      if (!st.isDirectory() || st.isSymbolicLink()) throw new Error('目标子目录无效')
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e
+      await fs.promises.mkdir(current)
+    }
+  }
+}
+
 export async function migrateDirectory(
   srcDir: string,
   destDir: string,
@@ -119,15 +132,14 @@ export async function migrateDirectory(
   let files = 0
   let bytes = 0
 
-  const resolvedSrc = path.resolve(srcDir)
-  const resolvedDest = path.resolve(destDir)
-  if (resolvedSrc === resolvedDest) return { files: 0, bytes: 0, conflicts, failed }
-
-  await fs.promises.mkdir(resolvedDest, { recursive: true })
-
-  const { rels, skipped } = await collectFiles(resolvedSrc, resolvedDest)
+  if (!path.relative(srcDir, destDir)) return { files: 0, bytes: 0, conflicts, failed }
+  const target = validateUserDataTarget(destDir, srcDir)
+  const resolvedSrc = await fs.promises.realpath(srcDir)
+  await fs.promises.mkdir(target, { recursive: true })
+  const resolvedDest = validateUserDataTarget(await fs.promises.realpath(target), resolvedSrc)
+  const { rels, skipped } = await collectFiles(resolvedSrc)
   // N43：非常规项（软链等）不复制，但要出现在结果里，界面才能如实告诉用户「哪些没迁」
-  failed.push(...skipped)
+  for (const rel of skipped) failed.push(rel)
   const total = rels.length
   const yieldEvery = Math.max(1, opts.yieldEvery ?? 25)
 
@@ -136,7 +148,12 @@ export async function migrateDirectory(
     const srcPath = path.join(resolvedSrc, rel)
     const destPath = path.join(resolvedDest, rel)
     try {
-      await fs.promises.mkdir(path.dirname(destPath), { recursive: true })
+      await ensureParent(resolvedDest, rel)
+      // 枚举后到复制前文件可能被替换，重新核对源文件类型和路径。
+      const real = await fs.promises.realpath(srcPath)
+      if (path.relative(srcPath, real) || !(await fs.promises.lstat(srcPath)).isFile()) {
+        throw new Error('源文件已变化')
+      }
       // COPYFILE_EXCL：目标已存在同名文件时抛 EEXIST，绝不覆盖（决策 D4=B）
       await fs.promises.copyFile(srcPath, destPath, fs.constants.COPYFILE_EXCL)
       const st = await fs.promises.stat(destPath)

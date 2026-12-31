@@ -13,6 +13,8 @@ import {
   decodeTopo,
   parseTopoXml,
   readTopoFile,
+  readPaperFile,
+  topologyToXml,
   parseDeviceInterfaces,
   resolveInterfaceName,
   importTopologyFile,
@@ -66,6 +68,42 @@ test('parseTopoXml：未知元素（shape/txttips）被忽略', () => {
     '<topo><devices><device name="R1" model="AR2220"/></devices><txttips text="AS 100"/></topo>'
   )
   assert.equal(topology.nodes.length, 1)
+})
+
+test('gzip 解压后继续识别 UTF-16 两种字节序及中文名', () => {
+  for (const big of [false, true]) {
+    const bytes = Buffer.from('\uFEFF' + XML_PLAIN, 'utf16le')
+    const result = decodeTopo(gzipSync(big ? bytes.swap16() : bytes))
+    assert.equal(result.encoding, big ? 'utf16be' : 'utf16le')
+    assert.equal(result.xml, XML_PLAIN)
+    assert.equal(result.gzipped, true)
+  }
+})
+
+test('拓扑往返保留禁用控制台和已有设备端口，名称中的实体只解码一次', () => {
+  const { topology } = parseTopoXml(`<topo><devices>
+    <dev name="new"/><dev name="PC1" model="PC" com_port="0"/>
+    <dev name="non-cli" com_port="0"/><dev name="R&amp;lt;1" com_port="2000"/>
+    <dev name="Server" model="Server"/>
+  </devices></topo>`)
+  const { xml, report } = topologyToXml(topology, { encoding: 'utf8' })
+  assert.ok(xml.includes('encoding="UTF-8"'))
+  assert.deepEqual(report.ports, { new: 2001, PC1: 0, 'non-cli': 0, 'R&lt;1': 2000, Server: 0 })
+  const nodes = parseTopoXml(xml).topology.nodes
+  assert.deepEqual(nodes.map((n) => n.deviceId), ['127.0.0.1:2001', undefined, undefined, '127.0.0.1:2000', undefined])
+  assert.equal(nodes[3].name, 'R&lt;1')
+})
+
+test('异常及冲突的控制台端口不绑定设备，导出拒绝非法和已耗尽的范围', () => {
+  const { topology, report } = parseTopoXml(`<topo><devices>
+    <dev name="a" com_port="2100"/><dev name="b" com_port="2100"/>
+    <dev name="c" com_port="2000x"/><dev name="d" com_port="-1"/><dev name="e" com_port="65536"/>
+  </devices></topo>`)
+  assert.equal(topology.nodes.length, 5)
+  assert.ok(topology.nodes.every((n) => !n.deviceId))
+  assert.equal(report.warnings.length, 4)
+  assert.throws(() => topologyToXml(topology, { startPort: 65535 }), /不足/)
+  assert.throws(() => topologyToXml(topology, { startPort: 2000.5 }), /整数/)
 })
 
 test('decodeTopo：gzip 魔数解压', () => {
@@ -375,6 +413,8 @@ test('v2.13 import_topology_file：超过体积上限的 .topo 被拒绝（不�
     fs.writeFileSync(file, '<topo/>')
     // truncate 造稀疏大文件，避免真的写 20 MB 内容
     fs.truncateSync(file, MAX_TOPO_FILE_BYTES + 1)
+    assert.throws(() => readTopoFile(file), /MB 上限/)
+    assert.throws(() => readPaperFile(file), /MB 上限/)
     const res = await importTopologyFile.handler({ path: file }, {})
     assert.equal(res.ok, false)
     assert.equal(res.error.code, 'BAD_PARAM')

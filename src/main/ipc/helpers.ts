@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { MAX_ATTACHMENTS } from '@shared/attachments'
 import { app } from 'electron'
-import { newMcpServerId } from '@shared/profiles'
+import { MCP_SERVER_ID_RE, newMcpServerId } from '@shared/profiles'
 import { parseDeviceId } from '@shared/transport'
 import { readTopoFile } from '../core/topology/fromProjectFile'
 import { readPaperFile } from '../core/topology/fromPaper'
@@ -76,8 +76,9 @@ export function importTopoPath(services: Services, filePath: string): TopoImport
   if (resolved.includes('..')) return null
   if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) return null
   const { topology, report } = ext === '.paper' ? readPaperFile(resolved) : readTopoFile(resolved)
-  services.topology.setFile(topology, resolved)
-  return { topology, report }
+  if (topology.nodes.length === 0) throw new Error(report.warnings[0] ?? '工程中未识别到设备，已保留当前拓扑')
+  // 与 topologyUpdated 广播使用相同的合并结果，避免原始文件覆盖已保存的画布编辑。
+  return { topology: services.topology.setFile(topology, resolved), report }
 }
 
 /** 设置回传口径：密钥状态只回布尔与「哪些档案已配置」，密钥本身永不出主进程 */
@@ -94,7 +95,7 @@ export function wiresharkDirFromSettings(services: Services): string {
   return services.getSettings().wireshark.dir
 }
 
-export const MCP_SERVER_ID_RE = /^m-[a-z0-9][a-z0-9-]{0,63}$/
+export { MCP_SERVER_ID_RE }
 
 /**
  * 外部 MCP 服务器列表清洗（v1.5）：字段白名单 + 必填校验 + id 兜底发号。
@@ -110,9 +111,15 @@ export function sanitizeMcpServers(raw: unknown, current: McpServerConfig[]): Mc
     const o = item as Record<string, unknown>
     const name = toStr(o.name).trim().slice(0, 64)
     const transport = o.transport === 'stdio' ? 'stdio' : 'http'
-    const url = toStr(o.url).trim().slice(0, 512)
-    const command = toStr(o.command).trim().slice(0, 512)
+    const url = toStr(o.url).trim()
+    const command = toStr(o.command).trim()
     if (!name) continue
+    // 静默截短会改变实际的启动命令、地址或参数。
+    if (url.length > 512 || command.length > 512) throw new Error(`MCP 服务器「${name}」的地址或命令超过 512 字符`)
+    const args = Array.isArray(o.args) ? o.args : []
+    if (args.length > 32 || args.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
+      throw new Error(`MCP 服务器「${name}」最多支持 32 个不含空字符的字符串参数`)
+    }
     // 传输方式决定必填项：http 要地址，stdio 要命令
     if (transport === 'http' ? !url : !command) continue
     let id = toStr(o.id)
@@ -124,9 +131,7 @@ export function sanitizeMcpServers(raw: unknown, current: McpServerConfig[]): Mc
       transport,
       url,
       command,
-      args: Array.isArray(o.args)
-        ? o.args.filter((x): x is string => typeof x === 'string').slice(0, 32)
-        : [],
+      args: [...args],
       enabled: !!o.enabled,
       trusted: !!o.trusted
     })

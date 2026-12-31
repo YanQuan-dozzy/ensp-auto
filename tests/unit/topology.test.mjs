@@ -92,6 +92,24 @@ test('deriveTopology：两端相互上报只留一条链路，未知邻居生成
   )
 })
 
+test('两端反向上报同一链路且端口写法不同，交叉并联线仍能独立保留', async () => {
+  const a = probe('A', 'A', '', 'GE0/0/1  B  GE0/0/2  120\nGE0/0/2  B  GE0/0/1  120')
+  const b = probe('B', 'B', '', 'GigabitEthernet0/0/2  A  GE0/0/1  120\nGE0/0/1  A  GE0/0/2  120')
+  for (const probes of [[a, b], [b, a]]) {
+    const result = await deriveTopology(probes)
+    assert.deepEqual(result.links.map(linkIdentity).sort(), ['A|B|GE0/0/1->GE0/0/2', 'A|B|GE0/0/2->GE0/0/1'])
+  }
+})
+
+test('重名设备不随遍历顺序误连，未知邻居的大小写变体复用一个节点', async () => {
+  const result = await deriveTopology([
+    probe('a', 'A', '', 'GE0/0/1  SW1  GE0/0/1  120\nGE0/0/2  PC1  GE0/0/1  120\nGE0/0/3  pc1  GE0/0/2  120'),
+    probe('b', 'SW1', '', ''), probe('c', 'sw1', '', '')
+  ])
+  assert.deepEqual(result.links.map((l) => l.to), ['neighbor:PC1', 'neighbor:PC1'])
+  assert.equal(result.nodes.length, 4)
+})
+
 test('deriveTopology：同一对设备两条并接链路各自成条（按端口对去重，不再按设备对吞掉）', async () => {
   const lldp = ['GE0/0/1  SW1  GE0/0/1  120', 'GE0/0/2  SW1  GE0/0/2  120', ''].join('\n')
   const t = await deriveTopology([probe('127.0.0.1:2001', 'AR1', 'AR2220', lldp)])

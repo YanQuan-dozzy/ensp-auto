@@ -1,4 +1,5 @@
-import fs from 'node:fs'
+import { reportPath } from '../core/fs/report-path'
+import { atomicWriteFileSync } from '../core/fs/atomic'
 import path from 'node:path'
 import { buildChangeReport, type ChangeReportOptions } from '../core/store/change-report'
 import { MAX_TIMELINE_ITEMS } from '../core/store/changes'
@@ -50,10 +51,8 @@ export function collectChangeReport(
 
   const safe = safeFileName(title, { fallback: 'changes', maxLen: 40 })
   const dir = path.join(exportsDir, safe)
-  fs.mkdirSync(dir, { recursive: true })
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
-  const file = path.join(dir, `${safe}-changes-${stamp}.md`)
-  fs.writeFileSync(file, markdown, 'utf8')
+  const file = reportPath(dir, `${safe}-changes`, 'md')
+  atomicWriteFileSync(file, markdown)
 
   // 回传给 UI/agent 的条数是**应用筛选后**的数量，不是传入的记录总数
   const count = records.filter(

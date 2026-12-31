@@ -99,7 +99,7 @@ export function externalToolSpecs(mgr: McpClientManager, opts: ExternalToolOptio
       handler: async (args): Promise<ToolResult> => {
         const t0 = Date.now()
         const split = splitExternalToolName(def.namespaced)
-        const res = await mgr.callTool(def.namespaced, args)
+        const res = await mgr.callTool(def.namespaced, args, def)
         if (!res.ok) {
           return fail(
             'EXTERNAL_MCP_ERROR',

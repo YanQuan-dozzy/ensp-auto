@@ -22,6 +22,8 @@ import {
   namespaceToolName,
   // 手动配置
   MCP_IMPORT_EXAMPLE,
+  formatMcpArgs,
+  parseMcpArgs,
   relaxJson,
   parseMcpServersJson,
   // 数据占用与清理
@@ -91,6 +93,19 @@ test('relaxJson：转义引号不会把状态机带偏', () => {
 })
 
 // ————————————————————— 手动配置：识别多种写法 —————————————————————
+
+test('MCP 编辑和导入去重保留含空格路径、空参数及数组边界', () => {
+  for (const args of [[], ['-y', 'server'], ['--folder', 'C:\\My Lab\\data', ''], ['[foo]', 'bar']]) {
+    assert.deepEqual(parseMcpArgs(formatMcpArgs(args)), args)
+  }
+  assert.throws(() => parseMcpArgs('[1, "x"]'), /字符串数组/)
+  assert.throws(() => parseMcpArgs('["bad"'), /字符串数组/)
+  const r = parseMcpServersJson(JSON.stringify({ mcpServers: {
+    first: { command: 'node', args: ['a b'] },
+    second: { command: 'node', args: ['a', 'b'] }
+  } }))
+  assert.equal(r.servers.length, 2)
+})
 
 test('导入：标准的 mcpServers 包裹 + stdio/HTTP 两种传输', () => {
   const r = parseMcpServersJson(

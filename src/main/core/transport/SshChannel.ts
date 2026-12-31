@@ -31,6 +31,7 @@ export interface SshConnectConfig {
     | { type: 'privateKey'; key: string; passphrase?: string }
   /** ssh2 readyTimeout，默认 20000ms */
   readyTimeoutMs?: number
+  signal?: AbortSignal
 }
 
 class SshChannel implements ByteChannel {
@@ -115,21 +116,35 @@ export function connectSsh(cfg: SshConnectConfig): Promise<ByteChannel> {
   const readyTimeoutMs = cfg.readyTimeoutMs ?? 20000
 
   return new Promise<ByteChannel>((resolve, reject) => {
+    if (cfg.signal?.aborted) return reject(new Error('已取消 SSH 连接'))
     let handshakeDone = false
+    // ssh2 的 readyTimeout 只管握手，ready 之后的 shell 请求也可能一直没有响应。
+    const timer = setTimeout(() => onHandshakeError(new Error(`SSH 建立通道超时（${readyTimeoutMs}ms）`)), readyTimeoutMs)
+    const onCancel = (): void => onHandshakeError(new Error('已取消 SSH 连接'))
+    const onClosed = (): void => onHandshakeError(new Error('SSH 通道就绪前连接已关闭'))
+    const cleanup = (): void => {
+      handshakeDone = true
+      clearTimeout(timer)
+      cfg.signal?.removeEventListener('abort', onCancel)
+      client.off('close', onClosed)
+    }
     // 握手期错误：reject 而不是桥接（此时还没有任何上层消费者）
     const onHandshakeError = (err: Error): void => {
       if (handshakeDone) return
-      handshakeDone = true
+      cleanup()
       try {
-        client.end()
+        client.destroy()
       } catch {
         /* 忽略 */
       }
       reject(err)
     }
 
+    cfg.signal?.addEventListener('abort', onCancel, { once: true })
+    client.once('close', onClosed)
     client.on('error', onHandshakeError)
-    client.on('ready', () => {
+    client.once('ready', () => {
+      if (handshakeDone) return
       // 不带 pty：VRP 的 SSH 交互 shell 是纯 line mode，与 telnet 行为一致。
       // 注意 ssh2 的 shell() 签名是 shell(wndopts, opts, cb) —— 只要 wndopts !== false
       // 就会默认请求 pty，所以必须显式传 false 跳过。
@@ -151,7 +166,7 @@ export function connectSsh(cfg: SshConnectConfig): Promise<ByteChannel> {
           }
           return
         }
-        handshakeDone = true
+        cleanup()
         ch.attach(stream)
         resolve(ch)
       })

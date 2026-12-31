@@ -1,4 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { ListToolsResultSchema, type ListToolsResult, type Request } from '@modelcontextprotocol/sdk/types.js'
+import type { RequestOptions } from '@modelcontextprotocol/sdk/shared/protocol.js'
+import type { AnySchema, SchemaOutput } from '@modelcontextprotocol/sdk/server/zod-compat.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import type { McpServerConfig, McpServerStatus, McpToolInfo } from '@shared/types'
@@ -28,6 +31,38 @@ import {
 
 const CONNECT_TIMEOUT_MS = 8000
 const CALL_TIMEOUT_MS = 30000
+const MAX_TOOL_PAGES = 64
+
+/**
+ * SDK v1 的 listTools 每调用一次都会重建输出校验器。先在 request 层合并各页，
+ * 让 SDK 一次性为完整清单建立校验器，并保留工具的任务执行约束。
+ */
+class PaginatedClient extends Client {
+  override async request<T extends AnySchema>(
+    request: Request,
+    schema: T,
+    options?: RequestOptions
+  ): Promise<SchemaOutput<T>> {
+    const result = await super.request(request, schema, options)
+    if (request.method !== 'tools/list' || !Object.is(schema, ListToolsResultSchema)) return result
+    const list = result as ListToolsResult
+    const seen = new Set<string>()
+    while (list.nextCursor !== undefined) {
+      const cursor = list.nextCursor
+      if (seen.has(cursor)) throw new Error('MCP 工具清单重复返回同一分页游标')
+      if (seen.size >= MAX_TOOL_PAGES - 1) throw new Error(`MCP 工具清单页数超过 ${MAX_TOOL_PAGES}`)
+      seen.add(cursor)
+      const page = await super.request(
+        { method: 'tools/list', params: { ...request.params, cursor } },
+        ListToolsResultSchema,
+        options
+      )
+      for (const tool of page.tools) list.tools.push(tool)
+      list.nextCursor = page.nextCursor
+    }
+    return result
+  }
+}
 
 /** 工具名命名空间前缀（与 MCP 生态惯例一致，一眼能认出是外部工具） */
 export const MCP_TOOL_PREFIX = 'mcp__'
@@ -104,6 +139,7 @@ export interface ExternalToolDef {
 }
 
 interface Connection {
+  token: symbol
   config: McpServerConfig
   signature: string
   client: Client
@@ -137,7 +173,7 @@ type McpTransport = Parameters<Client['connect']>[0]
 const SHELL_METACHARS_RE = /[\r\n;|&`<>]/
 
 export function signatureOf(cfg: McpServerConfig): string {
-  return [cfg.transport, cfg.url, cfg.command, cfg.args.join('\u0000')].join('|')
+  return JSON.stringify([cfg.transport, cfg.url, cfg.command, cfg.args])
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
@@ -158,6 +194,9 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
 
 export class McpClientManager {
   private readonly conns = new Map<string, Connection>()
+  private readonly bindings = new WeakMap<ExternalToolDef, symbol>()
+  private readonly opening = new Set<Client>()
+  private generation = 0
   private readonly statuses = new Map<string, McpServerStatus>()
   private syncing: Promise<McpServerStatus[]> | null = null
 
@@ -173,23 +212,27 @@ export class McpClientManager {
    */
   sync(configs: readonly McpServerConfig[]): Promise<McpServerStatus[]> {
     const snapshot = configs.map((c) => ({ ...c, args: [...c.args] }))
-    const run = (): Promise<McpServerStatus[]> => this.doSync(snapshot)
+    const generation = this.generation
+    const run = (): Promise<McpServerStatus[]> => this.doSync(snapshot, generation)
     const chained = this.syncing ? this.syncing.then(run, run) : run()
     // 记录链尾；即使这一次失败，下一次仍能接着来
     this.syncing = chained.catch(() => [])
     return chained
   }
 
-  private async doSync(configs: readonly McpServerConfig[]): Promise<McpServerStatus[]> {
+  private async doSync(configs: readonly McpServerConfig[], generation: number): Promise<McpServerStatus[]> {
+    const cancelled = (): boolean => generation !== this.generation
     const keep = new Set<string>()
 
     for (const cfg of configs) {
+      if (cancelled()) return []
       keep.add(cfg.id)
       const existing = this.conns.get(cfg.id)
 
       if (!cfg.enabled) {
         if (existing) {
           await this.closeOne(cfg.id)
+          if (cancelled()) return []
         }
         this.statuses.set(cfg.id, statusOf(cfg, { connected: false, tools: [] }))
         continue
@@ -208,10 +251,14 @@ export class McpClientManager {
       }
 
       if (existing) await this.closeOne(cfg.id)
+      if (cancelled()) return []
 
-      const t0 = Date.now()
       try {
-        const conn = await this.connect(cfg, Date.now() - t0)
+        const conn = await this.connect(cfg)
+        if (cancelled()) {
+          await conn.client.close().catch(() => undefined)
+          return []
+        }
         this.conns.set(cfg.id, conn)
         // N49：连接建立后再订阅生命周期（此时 conns 已就位，onGone 才能判定「仍是当前连接」）
         this.attachLifecycle(cfg, conn.client)
@@ -220,6 +267,7 @@ export class McpClientManager {
           statusOf(cfg, { connected: true, tools: conn.tools, latencyMs: conn.latencyMs })
         )
       } catch (e) {
+        if (cancelled()) return []
         this.statuses.set(
           cfg.id,
           statusOf(cfg, {
@@ -233,8 +281,10 @@ export class McpClientManager {
 
     // 配置里已删除的服务器：断开并清掉状态
     for (const id of [...this.conns.keys()]) {
+      if (cancelled()) return []
       if (!keep.has(id)) await this.closeOne(id)
     }
+    if (cancelled()) return []
     for (const id of [...this.statuses.keys()]) {
       if (!keep.has(id)) this.statuses.delete(id)
     }
@@ -248,7 +298,7 @@ export class McpClientManager {
   async test(cfg: McpServerConfig): Promise<McpServerStatus> {
     const t0 = Date.now()
     try {
-      const conn = await this.connect(cfg, 0)
+      const conn = await this.connect(cfg)
       await conn.client.close().catch(() => undefined)
       return statusOf(cfg, { connected: true, tools: conn.tools, latencyMs: conn.latencyMs })
     } catch (e) {
@@ -261,46 +311,43 @@ export class McpClientManager {
     }
   }
 
-  private async connect(cfg: McpServerConfig, _elapsed: number): Promise<Connection> {
+  private async connect(cfg: McpServerConfig): Promise<Connection> {
     const t0 = Date.now()
-    const client = new Client(
+    const client = new PaginatedClient(
       { name: 'ensp-auto', version: '1.5.0' },
       { capabilities: {} }
     )
     const transport = this.buildTransport(cfg)
-
+    const timeout = this.opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS
+    const tools: McpToolInfo[] = []
+    const rawSchemas = new Map<string, Record<string, unknown>>()
+    this.opening.add(client)
     try {
       await withTimeout(
         client.connect(transport),
-        this.opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS,
+        timeout,
         cfg.transport === 'http' ? '连接 MCP 服务器' : '启动 MCP 进程'
       )
-    } catch (e) {
-      // N14：connect 期间 stdio 传输已经 spawn 了子进程（http 也已建立半截连接）——
-      // 超时/失败时若不显式 close，子进程就成为孤儿；而 sync 在启动、改配置时都会触发，
-      // 服务器一卡死就每次泄漏一个。listTools 的失败分支早已这么做，这里补齐。
-      await client.close().catch(() => undefined)
-      throw e
-    }
-
-    let tools: McpToolInfo[] = []
-    const rawSchemas = new Map<string, Record<string, unknown>>()
-    try {
-      const res = await withTimeout(client.listTools(), CONNECT_TIMEOUT_MS, '获取工具清单')
+      // 清单的所有分页共用一个超时预算。
+      const res = await withTimeout(client.listTools(), timeout, '获取工具清单')
       for (const t of res.tools ?? []) {
         if (typeof t?.name !== 'string' || !t.name) continue
+        if (rawSchemas.has(t.name)) throw new Error(`MCP 工具清单存在重名工具：${t.name}`)
         tools.push({ name: t.name, description: t.description ?? '' })
         if (t.inputSchema && typeof t.inputSchema === 'object') {
           rawSchemas.set(t.name, t.inputSchema as Record<string, unknown>)
         }
       }
     } catch (e) {
-      // 连上了但拿不到工具清单：断开，避免留下半死不活的连接
+      // 握手或清单任一阶段失败都需回收 stdio 子进程和 HTTP 连接。
       await client.close().catch(() => undefined)
       throw e
+    } finally {
+      this.opening.delete(client)
     }
 
     return {
+      token: Symbol(cfg.id),
       config: { ...cfg, args: [...cfg.args] },
       signature: signatureOf(cfg),
       client,
@@ -355,12 +402,16 @@ export class McpClientManager {
       this.conns.delete(cfg.id)
       this.statuses.set(
         cfg.id,
-        statusOf(cfg, { connected: false, tools: [], error: `MCP 服务器连接已断开：${reason}` })
+        statusOf(cur.config, { connected: false, tools: [], error: `MCP 服务器连接已断开：${reason}` })
       )
       this.opts.onChange?.(this.list())
     }
     client.onclose = () => onGone('进程退出或连接被关闭')
-    client.onerror = (e) => onGone(e instanceof Error ? e.message : String(e))
+    client.onerror = (e) => {
+      if (this.conns.get(cfg.id)?.client !== client) return
+      onGone(e instanceof Error ? e.message : String(e))
+      void client.close().catch(() => undefined)
+    }
   }
 
   private async closeOne(id: string): Promise<void> {
@@ -381,7 +432,7 @@ export class McpClientManager {
         // D8：碰撞兜底改为「先裁长度、再带服务器+工具名派生的哈希后缀」（dedupeToolName）
         const namespaced = dedupeToolName(cfg.name, t.name, seen)
         seen.add(namespaced)
-        out.push({
+        const def = {
           serverId: id,
           serverName: cfg.name,
           toolName: t.name,
@@ -389,7 +440,9 @@ export class McpClientManager {
           description: t.description || `来自 MCP 服务器「${cfg.name}」的工具`,
           inputSchema: conn.rawSchemas.get(t.name) ?? { type: 'object', properties: {} },
           trusted: cfg.trusted
-        })
+        }
+        this.bindings.set(def, conn.token)
+        out.push(def)
       }
     }
     return out
@@ -398,12 +451,18 @@ export class McpClientManager {
   /** 调用外部工具；namespaced 必须是 externalTools() 里给出的名字 */
   async callTool(
     namespaced: string,
-    args: unknown
+    args: unknown,
+    expected?: ExternalToolDef
   ): Promise<{ ok: boolean; text: string; error?: string }> {
     const def = this.externalTools().find((t) => t.namespaced === namespaced)
     if (!def) return { ok: false, text: '', error: `未连接的工具：${namespaced}` }
     const conn = this.conns.get(def.serverId)
     if (!conn) return { ok: false, text: '', error: `MCP 服务器未连接：${def.serverName}` }
+    // 旧任务捕获的审批级别只适用于当时的连接、工具和信任配置。
+    if (expected && (this.bindings.get(expected) !== conn.token ||
+        expected.toolName !== def.toolName || expected.trusted !== def.trusted)) {
+      return { ok: false, text: '', error: 'MCP 连接或信任设置已变化，请重新选择工具' }
+    }
 
     try {
       const res = await withTimeout(
@@ -432,10 +491,15 @@ export class McpClientManager {
   }
 
   async closeAll(): Promise<void> {
-    const ids = [...this.conns.keys()]
-    await Promise.all(ids.map((id) => this.closeOne(id)))
+    // 先作废排队的同步，再关闭仍在握手或翻页的客户端。新 sync 在回收完成后执行。
+    this.generation++
     this.statuses.clear()
-    this.syncing = null
+    const closing = [
+      ...[...this.conns.keys()].map((id) => this.closeOne(id)),
+      ...[...this.opening].map((client) => client.close().catch(() => undefined))
+    ]
+    this.syncing = Promise.all([this.syncing, ...closing]).then(() => [])
+    await this.syncing
   }
 }
 
@@ -458,15 +522,18 @@ function statusOf(
 }
 
 function extractText(res: unknown): string {
-  const content = (res as { content?: unknown }).content
-  if (!Array.isArray(content)) return ''
+  const { content, structuredContent } = res as { content?: unknown; structuredContent?: unknown }
   const parts: string[] = []
-  for (const item of content) {
+  for (const item of Array.isArray(content) ? content : []) {
     if (!item || typeof item !== 'object') continue
     const o = item as Record<string, unknown>
     if (o.type === 'text' && typeof o.text === 'string') parts.push(o.text)
     else if (o.type === 'image') parts.push('[图片内容]')
     else if (typeof o.text === 'string') parts.push(o.text)
   }
-  return parts.join('\n')
+  const text = parts.join('\n')
+  if (!text.trim() && structuredContent && typeof structuredContent === 'object') {
+    return JSON.stringify(structuredContent)
+  }
+  return text
 }

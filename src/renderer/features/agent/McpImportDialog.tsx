@@ -30,10 +30,11 @@ export function McpImportDialog({
 }: {
   existing: readonly McpServerConfig[]
   onCancel: () => void
-  onImported: (servers: McpServerConfig[], warnings: string[]) => void
+  onImported: (servers: McpServerConfig[], warnings: string[]) => Promise<void>
 }): ReactNode {
   const [text, setText] = useState('')
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
   const [warnings, setWarnings] = useState<string[]>([])
 
   /**
@@ -53,14 +54,22 @@ export function McpImportDialog({
     return r.ok ? { tone: 'ok' as const, names: r.servers.map((s) => s.name) } : null
   }, [text, existing])
 
-  const confirm = (): void => {
+  const confirm = async (): Promise<void> => {
+    if (saving) return
     const r = parseMcpServersJson(text, existing)
     if (!r.ok) {
       setError(r.error ?? '导入失败')
       setWarnings(r.warnings)
       return
     }
-    onImported(r.servers, r.warnings)
+    setSaving(true)
+    try {
+      await onImported(r.servers, r.warnings)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setSaving(false)
+    }
   }
 
   return (
@@ -154,7 +163,7 @@ export function McpImportDialog({
             <button className="btn" onClick={onCancel}>
               取消
             </button>
-            <button className="btn primary" onClick={confirm} disabled={!text.trim()}>
+            <button className="btn primary" onClick={confirm} disabled={!text.trim() || saving}>
               确认导入
             </button>
           </div>

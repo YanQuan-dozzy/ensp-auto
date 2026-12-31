@@ -38,6 +38,9 @@ export const MAX_TOPO_FILE_BYTES = 20 * 1024 * 1024
 
 /** gunzip 后的解压上限：挡住 gzip 炸弹（小文件解出几十 GB 直接 OOM） */
 export const MAX_TOPO_DECODED_BYTES = 64 * 1024 * 1024
+// XML 中一个 count 属性即可展开大量字符串，压缩和文件体积上限无法限制展开量。
+export const MAX_DEVICE_INTERFACES = 4096
+const MAX_PROJECT_INTERFACES = 262144
 
 /**
  * 文本字节解码：严格 UTF-8 优先；非法（真机中文版 .topo 实为 GBK，且头部谎称
@@ -54,18 +57,14 @@ export function decodeText(buf: Buffer): { text: string; encoding: 'utf8' | 'gbk
 /** 解码原始字节：gzip 魔数 → gunzip；BOM → utf-16le/be；否则按 UTF-8/GBK 智能解码 */
 export function decodeTopo(buf: Buffer): DecodedTopo {
   const gzipped = buf.length > 2 && buf[0] === 0x1f && buf[1] === 0x8b
+  if (gzipped) buf = gunzipSync(buf, { maxOutputLength: MAX_TOPO_DECODED_BYTES })
   let xml: string
   let encoding = 'utf8'
-  if (gzipped) {
-    // v2.13：限制解压输出，避免 gzip 炸弹把主进程撑爆（超限抛错，上层 catch 成 UNKNOWN）
-    const d = decodeText(gunzipSync(buf, { maxOutputLength: MAX_TOPO_DECODED_BYTES }))
-    xml = d.text
-    encoding = d.encoding
-  } else if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
     xml = buf.subarray(2).toString('utf16le')
     encoding = 'utf16le'
   } else if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
-    xml = swapBytes(buf.subarray(2)).toString('utf16le')
+    xml = new TextDecoder('utf-16be').decode(buf)
     encoding = 'utf16be'
   } else if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
     const d = decodeText(buf.subarray(3))
@@ -77,15 +76,6 @@ export function decodeTopo(buf: Buffer): DecodedTopo {
     encoding = d.encoding
   }
   return { xml, gzipped, encoding }
-}
-
-function swapBytes(buf: Buffer): Buffer {
-  const out = Buffer.alloc(buf.length)
-  for (let i = 0; i + 1 < buf.length; i += 2) {
-    out[i] = buf[i + 1]!
-    out[i + 1] = buf[i]!
-  }
-  return out
 }
 
 interface ParsedDevice {
@@ -102,11 +92,11 @@ const ATTR_RE = /([\w:-]+)\s*=\s*"([^"]*)"/gi
 /** 最小 XML 实体解码（写回自产的 &amp;/&lt;/&gt;/&quot;/&apos; 与真机同名） */
 function decodeEntities(s: string): string {
   return s
-    .replace(/&amp;/g, '&')
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&')
 }
 
 function parseAttrs(tag: string): Record<string, string> {
@@ -130,12 +120,10 @@ function extractDeviceElements(xml: string): DeviceElement[] {
   const devBlock = /<devices[^>]*>([\s\S]*?)<\/devices>/i.exec(xml)
   const source = devBlock ? devBlock[1]! : xml.replace(/<interfacePair[\s\S]*?<\/interfacePair>/gi, '')
   const out: DeviceElement[] = []
-  // 成对优先（非贪婪取到首个闭合标签），否则按自闭合
-  const re =
-    /<\s*(?:device|dev)\b([^>]*)>([\s\S]*?)<\/\s*(?:device|dev)\s*>|<\s*(?:device|dev)\b([^>]*?)\/\s*>/gi
+  // 先识别自闭合结束符，否则 <dev .../> 会吃掉下一台带 slot 的设备及其结束标签。
+  const re = /<\s*(?:device|dev)\b([^>]*?)(?:\/\s*>|>([\s\S]*?)<\/\s*(?:device|dev)\s*>)/gi
   for (const m of source.matchAll(re)) {
-    if (m[1] !== undefined) out.push({ attrs: m[1] ?? '', inner: m[2] ?? '' })
-    else out.push({ attrs: m[3] ?? '', inner: '' })
+    out.push({ attrs: m[1] ?? '', inner: m[2] ?? '' })
   }
   return out
 }
@@ -163,13 +151,14 @@ export function parseDeviceInterfaces(innerXml: string, opts?: { isSwitch?: bool
     const base = a['interfacename'] || a['name'] || a['sztype'] || a['type'] || ''
     if (!base) continue
     const hasTriplet = a['slotindex'] !== undefined || a['cardindex'] !== undefined || a['interfaceindex'] !== undefined
+    const total = hasTriplet ? 1 : Number(a['count'] ?? 1)
+    if (!Number.isSafeInteger(total) || total < 0 || total > MAX_DEVICE_INTERFACES - out.length) {
+      throw new Error(`设备接口数量无效或超过 ${MAX_DEVICE_INTERFACES}，请检查工程中的 interface count`)
+    }
     if (hasTriplet) {
       out.push(`${base}${a['slotindex'] ?? 0}/${a['cardindex'] ?? 0}/${a['interfaceindex'] ?? 0}`)
       continue
     }
-    const countRaw = a['count']
-    const count = countRaw && Number.isFinite(Number(countRaw)) ? Number.parseInt(countRaw, 10) : 1
-    const total = Math.max(1, count)
     const start = nameCounters.get(base) ?? 0
     const baseUpper = base.toUpperCase()
     const offset =
@@ -205,7 +194,7 @@ function extractPairIndices(attrs: Record<string, string>): [number, number] | n
 }
 
 /** 解析设备标签的属性（容错字段名变体） */
-function parseDevice(attrs: Record<string, string>): ParsedDevice | null {
+function parseDevice(attrs: Record<string, string>, warnings: string[]): ParsedDevice | null {
   const name =
     attrs['name'] ||
     attrs['devicename'] ||
@@ -218,7 +207,9 @@ function parseDevice(attrs: Record<string, string>): ParsedDevice | null {
 
   const devid = attrs['devid'] || attrs['deviceid'] || attrs['id'] || attrs['uuid'] || undefined
   const portRaw = attrs['com_port'] || attrs['console'] || attrs['consoleport'] || attrs['porte'] || attrs['port']
-  const port = portRaw ? Number.parseInt(portRaw, 10) : NaN
+  const port = portRaw && /^\d+$/.test(portRaw.trim()) ? Number(portRaw) : NaN
+  const validPort = Number.isInteger(port) && port >= 0 && port <= 65535
+  if (portRaw && !validPort) warnings.push(`设备 ${name} 的控制台端口无效，已忽略`)
   // 真机坐标属性是 cx/cy，旧版/他版用 x/y
   const xRaw = attrs['cx'] ?? attrs['x']
   const yRaw = attrs['cy'] ?? attrs['y']
@@ -229,7 +220,7 @@ function parseDevice(attrs: Record<string, string>): ParsedDevice | null {
     ...(Number.isFinite(Number(xRaw)) ? { x: Number(xRaw) } : {}),
     ...(Number.isFinite(Number(yRaw)) ? { y: Number(yRaw) } : {}),
     ...(devid ? { devid } : {}),
-    ...(Number.isFinite(port) ? { comPort: port } : {})
+    ...(validPort ? { comPort: port } : {})
   }
 }
 
@@ -275,7 +266,7 @@ function extractLineEndpoints(tag: string): [string, string] | null {
 
 /**
  * 解析 .topo XML → Topology。
- * 节点 id = 设备名（文件内唯一，且与 LLDP 邻居名/实采对齐）；
+ * 节点 id 默认取设备名，重名时分配独立 id，防止合并时丢失设备。
  * deviceId = 有 com_port → 127.0.0.1:<port>（可连接、与实采同形），无 → 缺省。
  */
 export function parseTopoXml(xml: string): TopoParseResult {
@@ -283,34 +274,68 @@ export function parseTopoXml(xml: string): TopoParseResult {
   const nodes: TopologyNode[] = []
   const links: TopologyLink[] = []
   const idByKey = new Map<string, string>() // name/devid → node id
+  const ambiguous = new Set<string>()
+  const usedIds = new Set<string>()
+  // 名称和设备标识都可能被链路引用，冲突时不能靠解析顺序选择其中一端。
+  const register = (key: string, id: string): void => {
+    const k = key.toLowerCase()
+    const prev = idByKey.get(k)
+    if (prev && prev !== id) {
+      if (!ambiguous.has(k)) warnings.push(`设备名称或标识 ${key} 重复，已跳过仅能通过该标识定位的连线`)
+      ambiguous.add(k)
+    } else idByKey.set(k, id)
+  }
   const ifacesById = new Map<string, string[]>() // node id → 有序接口名数组
   const switchByKey = new Map<string, boolean>() // node key → 是否交换机（接口编号从 1 起）
 
   const elements = extractDeviceElements(xml)
+  const portOwners = new Map<number, TopologyNode>()
+  let interfaceCount = 0
   for (const el of elements) {
-    const d = parseDevice(parseAttrs(el.attrs))
+    const d = parseDevice(parseAttrs(el.attrs), warnings)
     if (!d) continue
-    const id = d.name
-    idByKey.set(id.toLowerCase(), id)
-    if (d.devid) idByKey.set(d.devid.toLowerCase(), id)
-    const isSwitch = guessRole(d.name, d.model) === 'switch'
+    let id = d.name
+    if (usedIds.has(id.toLowerCase())) {
+      let suffix = nodes.length + 1
+      do { id = `${d.name}#${suffix++}` } while (usedIds.has(id.toLowerCase()))
+    }
+    usedIds.add(id.toLowerCase())
+    register(d.name, id)
+    if (d.devid) register(d.devid, id)
+    const role = guessRole(d.name, d.model)
+    const isSwitch = role === 'switch'
     switchByKey.set(id.toLowerCase(), isSwitch)
     const ifaces = parseDeviceInterfaces(el.inner, { isSwitch })
+    interfaceCount += ifaces.length
+    if (interfaceCount > MAX_PROJECT_INTERFACES) throw new Error('工程接口总数过大，已停止展开接口表')
     if (ifaces.length > 0) ifacesById.set(id, ifaces)
-    nodes.push({
+    const node: TopologyNode = {
       id,
       name: d.name,
-      role: guessRole(d.name, d.model),
+      role,
       ...(d.model ? { model: d.model } : {}),
       ...(ifaces.length > 0 ? { interfaces: ifaces } : {}),
-      ...(d.comPort ? { deviceId: `127.0.0.1:${d.comPort}` } : {}),
       ...(d.x !== undefined ? { x: d.x } : {}),
       ...(d.y !== undefined ? { y: d.y } : {}),
       // B4 第四批：把工程里的原始摆放另存一份。自适应布局会覆盖 x/y，但「优先按 eNSP
       // 原始排布」需要知道源里是怎么摆的（哪台在左、哪台在上），故源坐标单独留档。
       ...(d.x !== undefined ? { srcX: d.x } : {}),
       ...(d.y !== undefined ? { srcY: d.y } : {})
-    })
+    }
+    if (d.comPort) {
+      const owner = portOwners.get(d.comPort)
+      if (owner) {
+        // 合并层会按 deviceId 对齐。重复端口不能让两个不同的节点被合成一台设备。
+        delete owner.deviceId
+        warnings.push(`设备 ${owner.name} 和 ${d.name} 的控制台端口 ${d.comPort} 冲突，已取消绑定`)
+      } else {
+        portOwners.set(d.comPort, node)
+        node.deviceId = `127.0.0.1:${d.comPort}`
+      }
+    } else if (d.comPort === 0 || role === 'pc' || role === 'cloud' || role === 'server') {
+      node.consoleDisabled = true
+    }
+    nodes.push(node)
   }
   if (nodes.length === 0) {
     warnings.push('未识别到任何设备。若为新版格式或压缩变体，需按真机 .topo 样例校准解析器。')
@@ -331,6 +356,7 @@ export function parseTopoXml(xml: string): TopoParseResult {
   // - `lineType` = eNSP 的 lineName（Copper / Serial / …），供渲染层区分线型（串口族走虚线）
   const linkSeqOfPair = new Map<string, number>()
   const addFileLink = (rawA: string, rawB: string, opts?: { label?: string; lineKey?: string; lineType?: string }): void => {
+    if (ambiguous.has(rawA.toLowerCase()) || ambiguous.has(rawB.toLowerCase())) return
     const a = idByKey.get(rawA.toLowerCase()) ?? rawA
     const b = idByKey.get(rawB.toLowerCase()) ?? rawB
     if (a === b) return
@@ -397,9 +423,31 @@ export function parseTopoXml(xml: string): TopoParseResult {
   }
 }
 
+/** 对话框、发现列表和工具入口统一在读取前限制大小。 */
+export function readProjectBytes(filePath: string): Buffer {
+  const fd = fs.openSync(filePath, 'r')
+  try {
+    const st = fs.fstatSync(fd)
+    if (!st.isFile()) throw new Error('请选择 .topo 或 .paper 文件')
+    if (st.size > MAX_TOPO_FILE_BYTES) {
+      throw new Error(`工程文件超过 ${MAX_TOPO_FILE_BYTES / 1024 / 1024} MB 上限`)
+    }
+    const buf = Buffer.allocUnsafe(st.size)
+    let done = 0
+    while (done < buf.length) {
+      const n = fs.readSync(fd, buf, done, buf.length - done, done)
+      if (!n) throw new Error('读取期间工程文件发生变化，请重试')
+      done += n
+    }
+    return buf
+  } finally {
+    fs.closeSync(fd)
+  }
+}
+
 /** 读 .topo 文件并解析（gzip / UTF-16 / UTF-8 自动识别） */
 export function readTopoFile(filePath: string): TopoParseResult {
-  const decoded = decodeTopo(fs.readFileSync(filePath))
+  const decoded = decodeTopo(readProjectBytes(filePath))
   const result = parseTopoXml(decoded.xml)
   result.report.gzipped = decoded.gzipped
   result.report.encoding = decoded.encoding

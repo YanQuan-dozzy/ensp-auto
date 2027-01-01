@@ -148,6 +148,11 @@ Set-Location ensp-auto
 - [开发与贡献指南](CONTRIBUTING.md) · 代码结构、测试、打包和提交说明
 - [提交问题](https://github.com/YanQuan-dozzy/ensp-auto/issues) · 请附版本、复现步骤和脱敏后的关键回显
 
+## 贡献者
+
+- [YanQuan-dozzy](https://github.com/YanQuan-dozzy)：项目作者与维护者
+- [Null-Reset](https://github.com/Null-Reset)：修复 `save` 保存失败（[#2](https://github.com/YanQuan-dozzy/ensp-auto/pull/2)）与设备扫描按真实 sysname 命名、排除非 VRP 端口（[#3](https://github.com/YanQuan-dozzy/ensp-auto/pull/3)）
+
 ## 开源许可
 
 eNSPAuto 采用 [MIT License](LICENSE)。分发本项目的副本或实质性部分时，请保留版权声明和许可声明。华为 eNSP 模拟器和第三方组件各自适用原有许可。

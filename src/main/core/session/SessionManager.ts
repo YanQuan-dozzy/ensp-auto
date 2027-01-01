@@ -399,7 +399,12 @@ export class SessionManager {
       }
       // 连接期间用户可能改名。保存最近端口或默认别名失败不应让已建立的连接被报告为失败。
       const saved = this.store.getAlias(id)
-      const explicit = name?.trim() && name.trim() !== String(target.port) ? name.trim() : undefined
+      const savedSource = this.store.getAliasSource(id)
+      const explicitRaw = name?.trim() && name.trim() !== String(target.port) ? name.trim() : undefined
+      // 传入名与当前自动别名相同时（一键连接把扫描到的名字原样传回）不算显式命名：
+      // 否则自动别名会被误标成 manual，之后扫描再也无法刷新为真实 sysname。
+      const explicit =
+        explicitRaw && !(savedSource === 'auto' && explicitRaw === saved) ? explicitRaw : undefined
       if (explicit) {
         // 调用方显式指定别名 → manual，不被自动命名覆盖
         session.name = explicit

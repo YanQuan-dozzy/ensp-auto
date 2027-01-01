@@ -89,6 +89,29 @@ test('手动命名（rename / manual）在扫描与重启后均不被覆盖', as
   }
 })
 
+test('传入名与当前自动别名相同（一键连接）不升级为 manual', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-auto-'))
+  const store = makeStore(dir)
+  const mgr = makeMgr(store)
+  const { mock, port } = await startMock('AR2')
+  const id = `127.0.0.1:${port}`
+  try {
+    const scanned = await mgr.scan(port, port, { timeoutMs: 800 })
+    assert.equal(scanned[0].name, 'AR2')
+    assert.equal(store.getAliasSource(id), 'auto')
+    // 模拟一键连接：deviceActions.connectAll 把扫描到的 d.name 原样传给 connect
+    const dev = await mgr.connect(port, scanned[0].name)
+    assert.equal(dev.name, 'AR2')
+    assert.equal(store.getAliasSource(id), 'auto', '沿用自动别名不得升级为 manual')
+    mgr.rename(id, '我的手动名')
+    assert.equal(store.getAliasSource(id), 'manual', '显式改名仍应标为 manual')
+  } finally {
+    mgr.closeAll()
+    await mock.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('probeDevice：不再用型号+端口覆盖别名', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'scan-pd-'))
   const store = makeStore(dir)
